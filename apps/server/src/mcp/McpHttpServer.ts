@@ -63,6 +63,7 @@ import {
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
+import * as QueuedCoordinatorAdvisory from "./QueuedCoordinatorAdvisory.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -1485,6 +1486,32 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, capturingServer));
 });
 
+const withQueuedCoordinatorAdvisory = Effect.fn("McpHttpServer.withQueuedCoordinatorAdvisory")(
+  function* <A, E, R>(registration: Effect.Effect<A, E, R>) {
+    const server = yield* McpServer.McpServer;
+    const advisory = yield* QueuedCoordinatorAdvisory.QueuedCoordinatorAdvisory;
+    const advisingServer = McpServer.McpServer.of({
+      ...server,
+      addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+        return server.addTool({
+          ...options,
+          // The tool call already owns its span.
+          handle: Effect.fnUntraced(function* (payload) {
+            const result = yield* options.handle(payload);
+            if (isInputRequired(result)) return result;
+            const invocation = yield* Effect.serviceOption(
+              McpInvocationContext.McpInvocationContext,
+            );
+            const caller = Option.getOrUndefined(invocation)?.thread;
+            return caller === undefined ? result : yield* advisory.append(result, caller);
+          }),
+        });
+      }),
+    });
+    return yield* registration.pipe(Effect.provideService(McpServer.McpServer, advisingServer));
+  },
+);
+
 /** Each tool call gets a span named for its tool; arguments stay out, as they carry prompts and IDs. */
 const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, R>(
   registration: Effect.Effect<A, E, R>,
@@ -1601,8 +1628,13 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
     withToolAnalytics(
       withToolResultCapture(
         withToolSpans(
-          withClientInput(
-            withAdvertisedSchemas(toolkit, McpServer.registerToolkit(decodeAsAdvertised(toolkit))),
+          withQueuedCoordinatorAdvisory(
+            withClientInput(
+              withAdvertisedSchemas(
+                toolkit,
+                McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+              ),
+            ),
           ),
         ),
       ),
@@ -1614,6 +1646,7 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
       >().layer,
     ),
     Layer.provide(McpServer.McpServer.layer),
+    Layer.provide(QueuedCoordinatorAdvisory.layer),
     Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)),
   );
 
@@ -1632,7 +1665,12 @@ const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, 
   register: Effect.Effect<A, E, R>,
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX> & RequirePresentation<Tools>,
 ) =>
-  Layer.effectDiscard(withToolAnalytics(withToolResultCapture(withToolSpans(register)))).pipe(
+  Layer.effectDiscard(
+    withToolAnalytics(
+      withToolResultCapture(withToolSpans(withQueuedCoordinatorAdvisory(register))),
+    ),
+  ).pipe(
+    Layer.provide(QueuedCoordinatorAdvisory.layer),
     Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)),
   );
 

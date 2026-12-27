@@ -9500,7 +9500,7 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
           taskIds: [WAKE_TASK_ID],
           awaited: true,
         }),
-        { matched: [WAKE_TASK_ID] },
+        { matched: [WAKE_TASK_ID], canReleaseTurn: true },
       );
       yield* h.finishTurn("Cleared again.");
       const secondCleared = h.lastProviderThread();
@@ -9656,75 +9656,254 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
-  it.effect("marks a running task awaited while the session is stuck on another message", () =>
-    Effect.gen(function* () {
-      const reading = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
-      const h = yield* makeClaudeHarness({
-        query: {
-          mcp: {
-            mcpServerStatus: Effect.succeed([
-              {
-                name: "probe.server",
-                status: "connected",
-                tools: [
-                  {
-                    name: "show_weather",
-                    _meta: { ui: { resourceUri: "ui://probe/weather.html" } },
-                  },
-                ],
-              },
-            ]),
-            readMcpResource: () =>
-              Deferred.succeed(reading, undefined).pipe(
-                Effect.andThen(Deferred.await(release)),
-                Effect.andThen(Effect.fail(claudeRunnerError("readMcpResource", "unavailable"))),
-              ),
+  it.effect.each(["unmark", "needs user action"] as const)(
+    "marks awaited work while busy without trusting an older pending %s",
+    (change) =>
+      Effect.gen(function* () {
+        const reading = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const h = yield* makeClaudeHarness({
+          query: {
+            mcp: {
+              mcpServerStatus: Effect.succeed([
+                {
+                  name: "probe.server",
+                  status: "connected",
+                  tools: [
+                    {
+                      name: "show_weather",
+                      _meta: { ui: { resourceUri: "ui://probe/weather.html" } },
+                    },
+                  ],
+                },
+              ]),
+              readMcpResource: () =>
+                Deferred.succeed(reading, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.andThen(Effect.fail(claudeRunnerError("readMcpResource", "unavailable"))),
+                ),
+            },
           },
-        },
-      });
-      yield* h.startTurn("Run tests and show the weather.");
-      yield* h.claude.emitAndWait(
-        F.init({
-          capabilities: [
-            "mcp_tool_ui_meta_v1",
-            "mcp_read_resource_v1",
-            "mcp_call_result_not_for_model_v1",
-          ],
-        }),
-      );
+        });
+        yield* h.startTurn("Run tests and show the weather.");
+        yield* h.claude.emitAndWait(
+          F.init({
+            capabilities: [
+              "mcp_tool_ui_meta_v1",
+              "mcp_read_resource_v1",
+              "mcp_call_result_not_for_model_v1",
+            ],
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.bgTasksChanged([
+            { task_id: WAKE_TASK_ID, task_type: "local_bash", description: "Run tests" },
+            { task_id: "other-build", task_type: "local_bash", description: "Build" },
+          ]),
+        );
+        yield* h.runtime.awaitBackgroundTasks!({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID],
+          awaited: true,
+        });
+        yield* h.harness.awaitEventOf(
+          "provider_thread.updated",
+          (event) =>
+            event.providerThread.pendingBackgroundTasks?.some(
+              (task) => task.taskId === WAKE_TASK_ID && task.awaited === true,
+            ) === true,
+        );
+        yield* h.claude.emitAndWait(
+          F.assistantToolUse({
+            id: "app-call",
+            name: "mcp__probe_server__show_weather",
+            input: {},
+          }),
+        );
+        yield* h.claude.emit(
+          F.toolResult(
+            { toolUseId: "app-call", content: "{}" },
+            { toolUseResult: { content: "{}", structuredContent: {} } },
+          ),
+        );
+        yield* Deferred.await(reading);
+
+        yield* h.runtime.awaitBackgroundTasks!({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID],
+          awaited: change !== "unmark",
+          needsUserAction: change === "needs user action",
+        });
+        const waiting = yield* h.runtime.awaitBackgroundTasks!({
+          providerThread: h.providerThread,
+          taskIds: ["other-build"],
+          awaited: true,
+        }).pipe(Effect.timeoutOption("15 seconds"), Effect.forkScoped);
+        yield* TestClock.adjust("15 seconds");
+        const answer = yield* Fiber.join(waiting);
+        assert.deepStrictEqual(answer, Option.some({ matched: ["other-build"] }));
+        assert.deepStrictEqual(
+          yield* h.runtime.awaitBackgroundTasks!({
+            providerThread: h.providerThread,
+            taskIds: [WAKE_TASK_ID, "other-build"],
+            awaited: true,
+          }),
+          { matched: [WAKE_TASK_ID, "other-build"], canReleaseTurn: true },
+        );
+        yield* Deferred.succeed(release, undefined);
+
+        yield* h.harness.awaitMatchingEvent(() =>
+          rosterEvents(h).some((event) =>
+            event.providerThread.pendingBackgroundTasks?.some((task) => task.awaited === true),
+          ),
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("does not release while another registered task needs user action", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      yield* h.startTurn("Wait for sign-in and the build.");
       yield* h.claude.emitAndWait(
         F.bgTasksChanged([
-          { task_id: WAKE_TASK_ID, task_type: "local_bash", description: "Run tests" },
+          { task_id: "sign-in", task_type: "local_bash", description: "Sign in" },
+          { task_id: "build", task_type: "local_bash", description: "Build" },
         ]),
       );
-      yield* h.claude.emitAndWait(
-        F.assistantToolUse({ id: "app-call", name: "mcp__probe_server__show_weather", input: {} }),
+      const wait = (taskIds: ReadonlyArray<string>, needsUserAction = false) =>
+        h.runtime.awaitBackgroundTasks!({
+          providerThread: h.providerThread,
+          taskIds,
+          awaited: true,
+          needsUserAction,
+        });
+      yield* wait(["sign-in"], true);
+      yield* h.harness.awaitEventOf(
+        "provider_thread.updated",
+        (e) =>
+          e.providerThread.pendingBackgroundTasks?.some(
+            (task) => task.taskId === "sign-in" && task.needsUserAction === true,
+          ) === true,
       );
-      yield* h.claude.emit(
-        F.toolResult(
-          { toolUseId: "app-call", content: "{}" },
-          { toolUseResult: { content: "{}", structuredContent: {} } },
-        ),
+      assert.isUndefined((yield* wait(["build"])).canReleaseTurn);
+      yield* h.harness.awaitEventOf(
+        "provider_thread.updated",
+        (e) =>
+          e.providerThread.pendingBackgroundTasks?.every((task) => task.awaited === true) === true,
       );
-      yield* Deferred.await(reading);
+      assert.isUndefined((yield* wait(["sign-in"])).canReleaseTurn);
+      assert.isTrue((yield* wait(["sign-in", "build"])).canReleaseTurn);
+      yield* h.finishTurn();
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
 
-      const waiting = yield* h.runtime.awaitBackgroundTasks!({
+  it.effect(
+    "clears foreground blockers after their query exits and ignores crash stop reports",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        yield* h.startTurn("Start a foreground agent.");
+        yield* h.claude.emitAndWait(
+          F.taskStarted({
+            taskId: "crashed-foreground",
+            toolUseId: "toolu-crashed-foreground",
+            subagentType: "general-purpose",
+            taskType: "local_agent",
+            isBackgrounded: false,
+          }),
+        );
+        yield* h.claude.endStream;
+        yield* h.awaitTerminal(1);
+        yield* h.startTurn("Continue with a background build.", { providerTurnOrdinal: 2 });
+        yield* h.claude.emitAndWait(
+          F.taskNotification({
+            taskId: "crashed-foreground",
+            toolUseId: "toolu-crashed-foreground",
+            status: "stopped",
+            summary: "",
+          }),
+        );
+        yield* h.claude.emitAndWait(wakeTaskStarted);
+        assert.isTrue(
+          (yield* h.runtime.awaitBackgroundTasks!({
+            providerThread: h.providerThread,
+            taskIds: [WAKE_TASK_ID],
+            awaited: true,
+          })).canReleaseTurn,
+        );
+        yield* h.finishTurn();
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("withholds release until a legacy unknown-mode subagent finishes", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      yield* h.startTurn("Run an agent and a build.");
+      yield* h.claude.emitAndWait(
+        F.taskStarted({
+          taskId: "legacy-agent",
+          toolUseId: "toolu-legacy",
+          taskType: "local_agent",
+        }),
+      );
+      yield* h.claude.emitAndWait(wakeTaskStarted);
+      const wait = h.runtime.awaitBackgroundTasks!({
         providerThread: h.providerThread,
         taskIds: [WAKE_TASK_ID],
         awaited: true,
-      }).pipe(Effect.timeoutOption("15 seconds"), Effect.forkScoped);
-      yield* TestClock.adjust("15 seconds");
-      const answer = yield* Fiber.join(waiting);
-      yield* Deferred.succeed(release, undefined);
-      assert.deepStrictEqual(answer, Option.some({ matched: [WAKE_TASK_ID] }));
-
-      yield* h.harness.awaitMatchingEvent(() =>
-        rosterEvents(h).some((event) =>
-          event.providerThread.pendingBackgroundTasks?.some((task) => task.awaited === true),
-        ),
+      });
+      assert.deepStrictEqual(yield* wait, { matched: [WAKE_TASK_ID] });
+      yield* h.claude.emitAndWait(
+        F.taskNotification({ taskId: "legacy-agent", toolUseId: "toolu-legacy" }),
       );
+      assert.deepStrictEqual(yield* wait, { matched: [WAKE_TASK_ID], canReleaseTurn: true });
+      yield* h.finishTurn();
     }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each(["Bash", "Monitor"] as const)(
+    "matches a child-owned %s without releasing the root turn",
+    (taskType) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        yield* h.startTurn("Wait on a child task.");
+        yield* h.claude.emitAndWait(
+          F.assistantToolUse({
+            id: "toolu-child-task",
+            name: taskType,
+            input: { command: "run-build" },
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.taskStarted({
+            taskId: "child-task",
+            toolUseId: "toolu-child-task",
+            taskType: "local_bash",
+            isBackgrounded: true,
+            parentTaskId: "background-agent",
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.bgTasksChanged([
+            {
+              task_id: "child-task",
+              task_type: "local_bash",
+              description: "Child task",
+              parent_task_id: "background-agent",
+            },
+          ]),
+        );
+        assert.deepStrictEqual(
+          yield* h.runtime.awaitBackgroundTasks!({
+            providerThread: h.providerThread,
+            taskIds: ["child-task"],
+            awaited: true,
+          }),
+          { matched: ["child-task"] },
+        );
+        yield* h.finishTurn();
+        assert.equal(h.publishedRoster()[0]?.kind, taskType === "Monitor" ? "monitor" : "command");
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect("holds only the background tasks the agent marks awaited, until they end", () =>
@@ -9769,6 +9948,49 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
         [WAKE_TASK_ID, true, true],
         ["dev-server", false, false],
       ]);
+
+      assert.equal(
+        (yield* awaitTasks({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID],
+          awaited: true,
+        })).canReleaseTurn,
+        undefined,
+      );
+
+      assert.equal(
+        (yield* awaitTasks({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID, "dev-server"],
+          awaited: true,
+        })).canReleaseTurn,
+        true,
+      );
+      yield* nextRoster((t) => t.every((x) => x.awaited === true && !x.needsUserAction));
+      assert.equal(
+        (yield* awaitTasks({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID, "dev-server"],
+          awaited: true,
+        })).canReleaseTurn,
+        true,
+      );
+      yield* awaitTasks({
+        providerThread: h.providerThread,
+        taskIds: ["dev-server"],
+        awaited: false,
+      });
+      yield* awaitTasks({
+        providerThread: h.providerThread,
+        taskIds: [WAKE_TASK_ID],
+        awaited: true,
+        needsUserAction: true,
+      });
+      yield* nextRoster(
+        (t) =>
+          t.some((x) => x.taskId === WAKE_TASK_ID && x.needsUserAction === true) &&
+          t.some((x) => !x.awaited),
+      );
 
       // Replacing snapshot rebuilds entries; mark survives.
       yield* h.claude.emit(roster(["dev-server", WAKE_TASK_ID]));
@@ -12085,12 +12307,36 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
       assert.equal(h.claude.processCount(), 2);
       yield* h.claude.emitTo(
         1,
-        subagentStarted({ taskId: "own-agent", toolUseId: "toolu-own-agent" }),
+        F.taskStarted({
+          taskId: "own-agent",
+          toolUseId: "toolu-own-agent",
+          subagentType: "general-purpose",
+          taskType: "local_agent",
+          isBackgrounded: false,
+        }),
       );
       yield* h.harness.awaitMatchingEvent(() => subagentStatus("own-agent") === "running");
 
+      // The stopping process must not take ownership from the replacement query.
+      yield* h.claude.emitAndWait(
+        F.taskStarted({
+          taskId: "own-agent",
+          toolUseId: "toolu-own-agent",
+          taskType: "local_agent",
+          isBackgrounded: false,
+        }),
+        0,
+      );
       yield* h.claude.endProcess(0);
       yield* Fiber.join(stop);
+      yield* h.claude.emitAndWait(wakeTaskStarted);
+      assert.isUndefined(
+        (yield* h.runtime.awaitBackgroundTasks!({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID],
+          awaited: true,
+        })).canReleaseTurn,
+      );
       yield* h.claude.emitTo(1, F.result({ result: "Resumed." }));
       yield* h.awaitTerminal(2);
 

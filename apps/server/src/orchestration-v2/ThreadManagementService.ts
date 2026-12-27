@@ -672,7 +672,11 @@ export interface ThreadManagementServiceShape {
     /** Only a person can end the awaited work; ignored when unmarking. */
     readonly needsUserAction?: boolean;
   }) => Effect.Effect<
-    { readonly matched: ReadonlyArray<string>; readonly unmatched: ReadonlyArray<string> },
+    {
+      readonly matched: ReadonlyArray<string>;
+      readonly unmatched: ReadonlyArray<string>;
+      readonly next?: string;
+    },
     ThreadManagementBackgroundWaitError
   >;
   readonly stopDelegatedTasks: (input: {
@@ -2595,7 +2599,7 @@ const make = Effect.gen(function* () {
         reason: "user_action_unsupported",
       });
     }
-    const { matched, unmatchedKind } = yield* runtime.value
+    const { matched, unmatchedKind, canReleaseTurn } = yield* runtime.value
       .awaitBackgroundTasks({
         providerThread,
         taskIds: input.taskIds,
@@ -2622,7 +2626,46 @@ const make = Effect.gen(function* () {
       });
     }
     const matchedIds = new Set(matched);
-    return { matched, unmatched: input.taskIds.filter((taskId) => !matchedIds.has(taskId)) };
+    const unmatched = input.taskIds.filter((taskId) => !matchedIds.has(taskId));
+    if (
+      input.awaited &&
+      !needsUserAction &&
+      unmatched.length === 0 &&
+      canReleaseTurn === true &&
+      runtime.value.holdsTurnForBackgroundWait !== true
+    ) {
+      const current = yield* orchestrator
+        .getThreadRecords(input.threadId, ["providerThreads", "runtimeRequests"], {
+          providerThreadIds: [providerThread.id],
+          runtimeRequestStatuses: ["pending"],
+        })
+        .pipe(Effect.timeout("1 second"), Effect.option);
+      if (Option.isNone(current)) return { matched, unmatched };
+      const checked = current.value;
+      if (
+        checked.thread.deletedAt === null &&
+        checked.thread.activeProviderThreadId === providerThread.id &&
+        checked.runtimeRequests.length === 0 &&
+        checked.providerThreads.some(
+          (candidate) =>
+            candidate.id === providerThread.id &&
+            candidate.providerSessionId === providerThread.providerSessionId &&
+            (candidate.pendingBackgroundTasks ?? []).every(
+              (task) =>
+                (task.kind === "command" || task.kind === "monitor") &&
+                matchedIds.has(task.taskId) &&
+                task.needsUserAction !== true,
+            ),
+        )
+      ) {
+        return {
+          matched,
+          unmatched,
+          next: "All registered background work can wake you. If no independent work remains, end your turn now. Completion will resume you. Do not poll or sleep while waiting.",
+        };
+      }
+    }
+    return { matched, unmatched };
   });
 
   // Mirrors what Orchestrator's thread.stop would change; a clause missing here leaves that work running.

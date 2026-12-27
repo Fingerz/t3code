@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vite-plus/test";
 import { useState } from "react";
 import { userEvent } from "vite-plus/test/browser";
-import { render } from "../../../test/render";
+import { fakeTimers, render } from "../../../test/render";
 import "~/index.css";
 
 // Vite serves the worker module through its transform with an inline source map (6.8 MB for
@@ -15,7 +15,12 @@ vi.mock(import("pdfjs-dist/build/pdf.worker.min.mjs?url"), async () => {
 });
 
 // Holds one page's Find text until the test opens it, so a scan can be observed mid-flight.
-const findGate = vi.hoisted(() => ({ page: 0, open: () => {}, opened: Promise.resolve() }));
+const findGate = vi.hoisted(() => ({
+  page: 0,
+  onHit: () => {},
+  opened: Promise.resolve() as Promise<void>,
+  overrideText: null as string | null,
+}));
 const textReads = vi.hoisted(() => ({ count: 0 }));
 vi.mock(import("./pdfDocument"), async (importOriginal) => {
   const actual = await importOriginal();
@@ -32,7 +37,16 @@ vi.mock(import("./pdfDocument"), async (importOriginal) => {
           const getTextContent = page.getTextContent.bind(page);
           page.getTextContent = async (params) => {
             textReads.count++;
-            if (number === findGate.page) await findGate.opened;
+            if (number === findGate.page) {
+              findGate.onHit();
+              await findGate.opened;
+              if (findGate.overrideText !== null) {
+                return {
+                  items: [{ str: findGate.overrideText, hasEOL: false }],
+                  styles: {},
+                } as unknown as Awaited<ReturnType<typeof getTextContent>>;
+              }
+            }
             return getTextContent(params);
           };
           return page;
@@ -43,6 +57,13 @@ vi.mock(import("./pdfDocument"), async (importOriginal) => {
     },
   };
 });
+
+function resetFindGate() {
+  findGate.page = 0;
+  findGate.onHit = () => {};
+  findGate.opened = Promise.resolve();
+  findGate.overrideText = null;
+}
 
 import PdfViewer, { type PdfViewState } from "./PdfViewer";
 import { readPdfBinaryAsset } from "./pdfDocument";
@@ -384,6 +405,99 @@ it("keeps the point under a pinch in place when the parent stores each view chan
 
     expect(Math.abs(pointY() - y)).toBeLessThan(3);
   } finally {
+    URL.revokeObjectURL(url);
+  }
+});
+
+it("shows Searching during debounce, clears stale state on error, and keeps text cache while Find stays open", async () => {
+  resetFindGate();
+  textReads.count = 0;
+  const pdf = testPdf([
+    { box: "0 0 612 792", rotate: 0, text: "BT /F1 24 Tf 30 700 Td (Budget page 1) Tj ET" },
+    { box: "0 0 612 792", rotate: 0, text: "BT /F1 24 Tf 30 700 Td (Budget page 2) Tj ET" },
+  ]);
+  const url = URL.createObjectURL(pdf);
+  try {
+    const container = document.createElement("div");
+    container.style.cssText = "display:flex;width:500px;height:600px";
+    await using screen = await render(<PdfViewer src={url} title="Error PDF" />, { container });
+    await expect.element(screen.getByText("1 / 2 pages"), { timeout: 10_000 }).toBeVisible();
+    (screen.getByRole("region", { name: "Error PDF" }).element() as HTMLElement).focus();
+    await userEvent.keyboard("{ControlOrMeta>}f{/ControlOrMeta}");
+    const find = screen.getByRole("searchbox", { name: "Find in PDF" });
+    await expect.element(find).toHaveFocus();
+
+    await find.fill("   ");
+    await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("button", { name: "Next matching page" }))
+      .not.toBeInTheDocument();
+
+    const page2 = Promise.withResolvers<void>();
+    const page2Reached = Promise.withResolvers<void>();
+    findGate.page = 2;
+    findGate.onHit = () => page2Reached.resolve();
+    findGate.opened = page2.promise;
+
+    {
+      using _timers = fakeTimers();
+      await find.fill("budget");
+      expect(screen.container.querySelector('[role="status"]')?.textContent).toBe("Searching…");
+      expect(
+        (screen.getByRole("button", { name: "Next matching page" }).element() as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+      vi.advanceTimersByTime(250);
+    }
+
+    await page2Reached.promise;
+    await expect.element(screen.getByRole("status")).toHaveTextContent("Searching…");
+    await expect.element(screen.getByRole("button", { name: "Next matching page" })).toBeDisabled();
+
+    page2.reject(new Error("Corrupt page 2"));
+    await expect.element(screen.getByRole("status")).toHaveTextContent("Corrupt page 2");
+    await expect.element(screen.getByRole("button", { name: "Next matching page" })).toBeDisabled();
+    await vi.waitFor(() => expect(screen.container.querySelector(".pdf-find-match")).toBeNull());
+
+    await screen.getByRole("button", { name: "Next page" }).click();
+    await expect.element(screen.getByText("2 / 2 pages")).toBeVisible();
+    (find.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(screen.getByText("2 / 2 pages")).toBeVisible();
+
+    // Oversized page text hits MAX_FIND_TEXT before caching, so a later read can still succeed.
+    resetFindGate();
+    findGate.page = 2;
+    findGate.overrideText = "a".repeat(4 * 1024 * 1024 + 1);
+    await find.fill("budget page");
+    await expect
+      .element(screen.getByRole("status"))
+      .toHaveTextContent("This PDF has too much text to search. Save it to search in another app.");
+    await expect.element(screen.getByRole("button", { name: "Next matching page" })).toBeDisabled();
+    await vi.waitFor(() => expect(screen.container.querySelector(".pdf-find-match")).toBeNull());
+
+    resetFindGate();
+    await find.fill("budget");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/2");
+    await expect.element(screen.getByRole("button", { name: "Next matching page" })).toBeEnabled();
+    const readsAfterSuccess = textReads.count;
+
+    // Clearing the query while Find stays open retains extracted page text.
+    await find.fill("");
+    await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+    await find.fill("budget page 2");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/1");
+    expect(textReads.count).toBe(readsAfterSuccess);
+
+    // Closing Find releases the text cache so reopening re-extracts.
+    await userEvent.keyboard("{Escape}");
+    await expect.element(find).not.toBeInTheDocument();
+    await userEvent.keyboard("{ControlOrMeta>}f{/ControlOrMeta}");
+    await find.fill("budget");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/2");
+    expect(textReads.count).toBe(readsAfterSuccess + 2);
+  } finally {
+    resetFindGate();
     URL.revokeObjectURL(url);
   }
 });

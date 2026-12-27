@@ -243,6 +243,26 @@ it.effect(
       yield* TestClock.adjust(30_000);
       expect(yield* call()).toEqual(result);
       yield* store.apply({
+        id: EventId.make("monitor-held"),
+        type: "run.updated",
+        threadId,
+        runId: monitor.id,
+        occurredAt: now,
+        payload: { ...monitor, ordinal: 2, queueHeld: true },
+      });
+      yield* TestClock.adjust(1_000);
+      expect(yield* call()).toEqual(result);
+      yield* store.apply({
+        id: EventId.make("monitor-released"),
+        type: "run.updated",
+        threadId,
+        runId: monitor.id,
+        occurredAt: now,
+        payload: { ...monitor, ordinal: 2 },
+      });
+      yield* TestClock.adjust(30_000);
+      expect(yield* call()).toEqual(result);
+      yield* store.apply({
         id: EventId.make("busy-completed"),
         type: "run.updated",
         threadId,
@@ -268,6 +288,118 @@ it.effect(
       yield* TestClock.adjust(29_999);
       expect(yield* call()).toEqual(result);
       yield* TestClock.adjust(1);
-      expect((yield* call()).structuredContent).toEqual(advised.structuredContent);
+      expect(yield* call()).toEqual(result);
+      yield* TestClock.adjust(30_000);
+      expect(
+        yield* call("first", {
+          ...invocation,
+          thread: { ...caller, providerSessionId: "replacement" },
+        }),
+      ).toEqual(result);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["queued", "completed"] as const)(
+  "counts earlier updates when the final watch notice is fresh and %s",
+  (endingStatus) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const advisory = yield* QueuedCoordinatorAdvisory.QueuedCoordinatorAdvisory;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("ended-watch");
+      const stamp = {
+        host: "github.com",
+        repository: "example/project",
+        number: 1,
+        watchStartedAt: DateTime.formatIso(now),
+        headSha: null,
+      };
+      const watch = {
+        startedAt: stamp.watchStartedAt,
+        headSha: null,
+        failedChecks: [],
+        passedChecks: [],
+        passed: false,
+        remarksThrough: stamp.watchStartedAt,
+        remarkIds: [],
+        conflicting: false,
+        wakes: 0,
+        checksPending: false,
+      };
+      yield* store.apply({
+        id: EventId.make("thread"),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: makeThread(threadId, now, {
+          pullRequests: [
+            {
+              host: stamp.host,
+              repository: "Example/Project",
+              number: 1,
+              url: "https://github.com/example/project/pull/1",
+              source: "agent",
+              linkedAt: stamp.watchStartedAt,
+              snapshot: null,
+              stack: null,
+              endedWatch: watch,
+            },
+          ],
+        }),
+      });
+      for (const [index, [id, status, at]] of (
+        [
+          ["busy", "running", now],
+          ["earlier", "queued", now],
+          ["ending", endingStatus, DateTime.add(now, { seconds: 29 })],
+        ] as const
+      ).entries()) {
+        const run = makeRun(threadId, RunId.make(id), at, { status, ordinal: index + 1 });
+        yield* store.apply({
+          id: EventId.make(`run:${id}`),
+          type: "run.updated",
+          threadId,
+          runId: run.id,
+          occurredAt: at,
+          payload: run,
+        });
+        yield* store.apply({
+          id: EventId.make(`message:${id}`),
+          type: "message.updated",
+          threadId,
+          runId: run.id,
+          occurredAt: at,
+          payload: makeMessage(threadId, run.userMessageId, at, {
+            role: "user",
+            runId: run.id,
+            ...(id === "busy"
+              ? {}
+              : {
+                  notification: {
+                    source: {
+                      kind: "monitor",
+                      pullRequest: {
+                        ...stamp,
+                        ...(id === "ending"
+                          ? { watchEnded: true, repository: "Example/Project" }
+                          : {}),
+                      },
+                    },
+                    outcome: "completed",
+                    summary: "Update",
+                  },
+                }),
+          }),
+        });
+      }
+      yield* TestClock.adjust(30_000);
+      const result = yield* advisory.append(new McpSchema.CallToolResult({ content: [] }), {
+        threadId,
+        providerSessionId: "session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      expect(result.content).toEqual([
+        { type: "text", text: expect.stringContaining("1 queued PR or delegation update") },
+      ]);
     }).pipe(Effect.provide(layerTest)),
 );

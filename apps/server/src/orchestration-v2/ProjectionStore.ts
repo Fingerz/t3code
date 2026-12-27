@@ -678,6 +678,13 @@ export interface ProjectionRecordFilter {
   readonly messageRoles?: ReadonlyArray<OrchestrationV2ConversationMessage["role"]>;
   readonly recentMessageLimit?: number;
   readonly monitorNotificationsOnly?: boolean;
+  /** One final notice per stopped PR watch, without loading the thread's message history. */
+  readonly monitorWatchEndsFor?: ReadonlyArray<{
+    readonly host: string;
+    readonly repository: string;
+    readonly number: number;
+    readonly watchStartedAt: string;
+  }>;
   /** User messages that are monitor notifications or delegated-completion wakes, through their partial index. */
   readonly delegatedTaskMessagesOnly?: true;
   readonly delegatedDeliveriesOnly?: true;
@@ -2000,6 +2007,18 @@ const shellIndexLineage = (row: {
   ...(row.workflow_step === null ? {} : { workflowStep: row.workflow_step === 1 }),
 });
 
+const encodeMonitorWatchEndKeys = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Array(
+      Schema.Struct({
+        host: Schema.String,
+        repository: Schema.String,
+        number: Schema.Number,
+        watchStartedAt: Schema.String,
+      }),
+    ),
+  ),
+);
 const encodeIdList = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeRowIdList = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.Number)));
 // Bucket sizes must match the `>> 10` / `>> 26` trigger shifts in 161_TimelineHistoryReadIndexes.ts.
@@ -6952,6 +6971,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   ${filter?.messageIds === undefined ? sql`` : sql`AND message_id IN (SELECT value FROM json_each(${encodeIdList(filter.messageIds)}))`}
                   ${filter?.messageRoles === undefined ? sql`` : sql`AND role IN (SELECT value FROM json_each(${encodeIdList(filter.messageRoles)}))`}
                   ${filter?.monitorNotificationsOnly === true ? sql`AND json_extract(payload_json, '$.notification.source.kind') = 'monitor'` : sql``}
+                  ${
+                    filter?.monitorWatchEndsFor === undefined
+                      ? sql``
+                      : sql`AND rowid IN (
+                    SELECT (
+                      SELECT ending.rowid FROM orchestration_v2_projection_messages AS ending
+                      WHERE ending.thread_id = ${threadId}
+                        AND json_extract(ending.payload_json, '$.notification.source.kind') = 'monitor'
+                        AND EXISTS (
+                          SELECT 1 FROM json_each(json_insert(
+                            COALESCE(json_extract(ending.payload_json, '$.notification.source.otherPullRequests'), '[]'),
+                            '$[#]', json_extract(ending.payload_json, '$.notification.source.pullRequest')
+                          )) AS stamp
+                          WHERE json_extract(stamp.value, '$.watchEnded') = 1
+                            AND json_extract(stamp.value, '$.host') = json_extract(wanted.value, '$.host') COLLATE NOCASE
+                            AND json_extract(stamp.value, '$.repository') = json_extract(wanted.value, '$.repository') COLLATE NOCASE
+                            AND json_extract(stamp.value, '$.number') = json_extract(wanted.value, '$.number')
+                            AND json_extract(stamp.value, '$.watchStartedAt') = json_extract(wanted.value, '$.watchStartedAt')
+                        )
+                      LIMIT 1
+                    ) FROM (SELECT DISTINCT value FROM json_each(${encodeMonitorWatchEndKeys(filter.monitorWatchEndsFor)})) AS wanted
+                  )`
+                  }
+
                   ${filter?.delegatedTaskMessagesOnly === true ? sql`AND ${sql.literal(DELEGATED_TASK_MESSAGE_CONDITION)}` : sql``}
                   ${filter?.messageRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.messageRunIds)}))`}
                 ${

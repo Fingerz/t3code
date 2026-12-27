@@ -10,6 +10,10 @@ import * as McpSchema from "effect/ai/McpSchema";
 
 import { isDeliverablePullRequestWake } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import {
+  threadPullRequestKeysEqual,
+  threadPullRequestsOf,
+} from "../sourceControl/threadPullRequests.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 const CHECK_INTERVAL_MS = 1_000;
@@ -95,6 +99,16 @@ const make = Effect.gen(function* () {
         const { thread, runs } = yield* store.getThreadRecords(caller.threadId, ["runs"], {
           runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
         });
+        yield* Ref.update(observed, (previous) => {
+          const seen = previous.get(caller.threadId);
+          if (seen === undefined) return previous;
+          const queuedIds = new Set(
+            runs.filter((run) => run.status === "queued").map((run) => run.id),
+          );
+          const next = new Map(previous);
+          next.set(caller.threadId, new Map([...seen].filter(([id]) => queuedIds.has(id))));
+          return next;
+        });
         const busy = runs.find((run) => run.status !== "queued");
         if (busy === undefined) return undefined;
         const busySince = DateTime.toEpochMillis(busy.startedAt ?? busy.requestedAt);
@@ -116,6 +130,28 @@ const make = Effect.gen(function* () {
           caller.threadId,
           queued.map((run) => run.userMessageId),
         );
+        const stoppedWatches = [...messages.values()].flatMap((message) => {
+          const source = message.notification?.source;
+          if (source?.kind !== "monitor" || source.pullRequest === undefined) return [];
+          return [source.pullRequest, ...(source.otherPullRequests ?? [])].filter(
+            (stamp) =>
+              stamp.watchEnded !== true &&
+              threadPullRequestsOf(thread).some(
+                (link) =>
+                  link.source !== "stack-dismissed" &&
+                  threadPullRequestKeysEqual(link, stamp) &&
+                  link.watch === undefined &&
+                  link.endedWatch?.startedAt === stamp.watchStartedAt,
+              ),
+          );
+        });
+        const endingMessages =
+          stoppedWatches.length === 0
+            ? []
+            : (yield* store.getThreadRecords(caller.threadId, ["messages"], {
+                monitorWatchEndsFor: stoppedWatches,
+              })).messages;
+        const projection = { thread, messages: [...messages.values(), ...endingMessages] };
         const deliveries = queued.filter((run) => {
           const message = messages.get(run.userMessageId);
           if (message?.delegatedCompletion !== undefined) return true;
@@ -125,7 +161,7 @@ const make = Effect.gen(function* () {
           if (source.kind === "monitor")
             return (
               (source.pullRequest !== undefined || (source.otherPullRequests?.length ?? 0) > 0) &&
-              isDeliverablePullRequestWake({ thread, messages: [...messages.values()] }, run)
+              isDeliverablePullRequestWake(projection, run)
             );
           return (
             (source.kind === "subagent" || source.kind === "delegated_task") &&
@@ -134,10 +170,10 @@ const make = Effect.gen(function* () {
               notice.outcome === "cancelled")
           );
         });
-        return { busy, deliveries };
+        return { deliveries };
       }).pipe(Effect.orElseSucceed(() => undefined));
       if (pending === undefined || pending.deliveries.length === 0) return result;
-      const key = `${sessionKey}:${pending.busy.id}`;
+      const key = caller.threadId;
       const count = yield* Ref.modify(observed, (previous) => {
         const seen = previous.get(key) ?? new Map<RunId, DeliveryNotice>();
         const due = pending.deliveries.filter((run) => {
@@ -148,12 +184,7 @@ const make = Effect.gen(function* () {
           );
         });
         if (due.length === 0) return [0, previous];
-        const notices = new Map(
-          pending.deliveries.flatMap((run) => {
-            const notice = seen.get(run.id);
-            return notice === undefined ? [] : [[run.id, notice] as const];
-          }),
-        );
+        const notices = new Map(seen);
         for (const run of due) {
           notices.set(run.id, { count: (seen.get(run.id)?.count ?? 0) + 1, lastAt: now });
         }

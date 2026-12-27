@@ -531,6 +531,15 @@ export async function runAcpMcpCliFastPath(
     Array.isArray(result.content)
   ) {
     const encoded = JSON.stringify(result.structuredContent);
+    const structured = result.structuredContent;
+    const originalEncoded =
+      typeof structured === "object" && structured !== null && "coordinatorAdvisory" in structured
+        ? JSON.stringify(
+            Object.fromEntries(
+              Object.entries(structured).filter(([key]) => key !== "coordinatorAdvisory"),
+            ),
+          )
+        : encoded;
     result = {
       ...result,
       content: result.content.filter(
@@ -541,7 +550,7 @@ export async function runAcpMcpCliFastPath(
             "type" in part &&
             part.type === "text" &&
             "text" in part &&
-            part.text === encoded
+            (part.text === encoded || part.text === originalEncoded)
           ),
       ),
     };

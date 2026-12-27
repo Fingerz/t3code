@@ -88,15 +88,16 @@ it("keeps the first answer when another letter was typed before it arrived", asy
   using _timers = fakeTimers();
   using search = setup();
   await using screen = await render(search.ui(""));
+  const output = screen.getByRole("status");
   await screen.rerender(search.ui("a"));
   await act(() => vi.runOnlyPendingTimers());
   await screen.rerender(search.ui("ab"));
   await search.answer("a");
-  expect(screen.container.textContent).toBe("a.ts | a.md");
+  await expect.element(output).toHaveTextContent("a.ts | a.md");
   await act(() => vi.runOnlyPendingTimers());
-  expect(screen.container.textContent).toBe("a.ts | a.md");
+  await expect.element(output).toHaveTextContent("a.ts | a.md");
   await search.answer("ab");
-  expect(screen.container.textContent).toBe("ab.ts | ab.md");
+  await expect.element(output).toHaveTextContent("ab.ts | ab.md");
 });
 
 it("drops results and errors on clear even if the next search starts immediately", async () => {
@@ -104,20 +105,21 @@ it("drops results and errors on clear even if the next search starts immediately
   using _timers = fakeTimers();
   using search = setup();
   await using screen = await render(search.ui(""));
+  const output = screen.getByRole("status");
   await screen.rerender(search.ui("a"));
   await act(() => vi.runOnlyPendingTimers());
   await search.answer("a");
-  expect(screen.container.textContent).toBe("a.ts | a.md");
+  await expect.element(output).toHaveTextContent("a.ts | a.md");
   await screen.rerender(search.ui(" "));
-  expect(screen.container.textContent).toBe("- | -");
+  await expect.element(output).toHaveTextContent("- | -");
   await screen.rerender(search.ui("b"));
-  expect(screen.container.textContent).toBe("- | -");
+  await expect.element(output).toHaveTextContent("- | -");
   await act(() => vi.runOnlyPendingTimers());
-  expect(screen.container.textContent).toBe("- | -");
+  await expect.element(output).toHaveTextContent("- | -");
   await search.fail("b");
-  expect(screen.container.textContent).toBe("Search failed | Search failed");
+  await expect.element(output).toHaveTextContent("Search failed | Search failed");
   await screen.rerender(search.ui(""));
-  expect(screen.container.textContent).toBe("- | -");
+  await expect.element(output).toHaveTextContent("- | -");
   await screen.rerender(search.ui("c"));
-  expect(screen.container.textContent).toBe("- | -");
+  await expect.element(output).toHaveTextContent("- | -");
 });

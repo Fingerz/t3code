@@ -9500,7 +9500,7 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
           taskIds: [WAKE_TASK_ID],
           awaited: true,
         }),
-        { matched: [WAKE_TASK_ID] },
+        { matched: [WAKE_TASK_ID], canReleaseTurn: true },
       );
       yield* h.finishTurn("Cleared again.");
       const secondCleared = h.lastProviderThread();
@@ -9717,7 +9717,10 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       yield* TestClock.adjust("15 seconds");
       const answer = yield* Fiber.join(waiting);
       yield* Deferred.succeed(release, undefined);
-      assert.deepStrictEqual(answer, Option.some({ matched: [WAKE_TASK_ID] }));
+      assert.deepStrictEqual(
+        answer,
+        Option.some({ matched: [WAKE_TASK_ID], canReleaseTurn: true }),
+      );
 
       yield* h.harness.awaitMatchingEvent(() =>
         rosterEvents(h).some((event) =>
@@ -9769,6 +9772,49 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
         [WAKE_TASK_ID, true, true],
         ["dev-server", false, false],
       ]);
+
+      assert.equal(
+        (yield* awaitTasks({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID],
+          awaited: true,
+        })).canReleaseTurn,
+        undefined,
+      );
+
+      assert.equal(
+        (yield* awaitTasks({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID, "dev-server"],
+          awaited: true,
+        })).canReleaseTurn,
+        true,
+      );
+      yield* nextRoster((t) => t.every((x) => x.awaited === true && !x.needsUserAction));
+      assert.equal(
+        (yield* awaitTasks({
+          providerThread: h.providerThread,
+          taskIds: [WAKE_TASK_ID, "dev-server"],
+          awaited: true,
+        })).canReleaseTurn,
+        true,
+      );
+      yield* awaitTasks({
+        providerThread: h.providerThread,
+        taskIds: ["dev-server"],
+        awaited: false,
+      });
+      yield* awaitTasks({
+        providerThread: h.providerThread,
+        taskIds: [WAKE_TASK_ID],
+        awaited: true,
+        needsUserAction: true,
+      });
+      yield* nextRoster(
+        (t) =>
+          t.some((x) => x.taskId === WAKE_TASK_ID && x.needsUserAction === true) &&
+          t.some((x) => !x.awaited),
+      );
 
       // Replacing snapshot rebuilds entries; mark survives.
       yield* h.claude.emit(roster(["dev-server", WAKE_TASK_ID]));
@@ -9946,6 +9992,7 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       );
       assert.deepStrictEqual(yield* waitOnForegroundOwned, {
         matched: ["foreground-owned-shell"],
+        canReleaseTurn: true,
       });
     }).pipe(Effect.provide(layerAdapterTest)),
   );

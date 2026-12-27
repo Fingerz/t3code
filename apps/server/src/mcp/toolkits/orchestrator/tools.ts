@@ -156,7 +156,7 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 const BackgroundWaitTool = Tool.make("t3_background_wait", {
   description:
-    "Keep thread Working for background shells/Monitors (not subagents, dev servers). `waiting=false` clears.",
+    "Keep thread Working for background shells/Monitors (not subagents, dev servers). With `next`, end your turn once independent work is done. Completion wakes you. `waiting=false` clears.",
   parameters: Schema.Struct({
     taskIds: Schema.Array(TrimmedNonEmptyString).check(
       Schema.isMinLength(1),
@@ -168,6 +168,7 @@ const BackgroundWaitTool = Tool.make("t3_background_wait", {
   success: Schema.Struct({
     matched: Schema.Array(Schema.String),
     unmatched: Schema.Array(Schema.String),
+    next: Schema.optional(Schema.String),
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",

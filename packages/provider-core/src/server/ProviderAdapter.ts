@@ -1124,6 +1124,8 @@ export interface ProviderAdapterSessionRuntime {
   }) => Effect.Effect<
     {
       readonly matched: ReadonlyArray<string>;
+      /** All native work is registered to wake after a cooperative turn end; no foreground work or requests block it. */
+      readonly canReleaseTurn?: true;
       /**
        * Why nothing matched. `foreground_subagent`: the tasks run and were marked, but stop when the
        * subagent that owns them ends its turn, so they cannot wake it. The others are for analytics:

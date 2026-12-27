@@ -73,12 +73,21 @@ export const makeBackgroundWait = Effect.fn("evaluateMcpToolUse.makeBackgroundWa
   const runtime = {
     driver,
     providerSessionId,
-    awaitBackgroundTasks: (input: { readonly taskIds: ReadonlyArray<string> }) =>
+    awaitBackgroundTasks: (input: {
+      readonly taskIds: ReadonlyArray<string>;
+      readonly awaited: boolean;
+      readonly needsUserAction?: boolean;
+    }) =>
       Effect.suspend(() =>
         calls++ < stalled
           ? Effect.never
           : Effect.succeed({
               matched: [...new Set(input.taskIds)].filter((id) => running.includes(id)),
+              ...(input.awaited &&
+              !input.needsUserAction &&
+              running.every((id) => input.taskIds.includes(id))
+                ? { canReleaseTurn: true as const }
+                : {}),
             }),
       ),
   } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
@@ -91,6 +100,7 @@ export const makeBackgroundWait = Effect.fn("evaluateMcpToolUse.makeBackgroundWa
               Effect.succeed({
                 thread: { id: threadId, deletedAt: null, activeProviderThreadId: providerThreadId },
                 providerThreads: [providerThread],
+                runtimeRequests: [],
               } as unknown as OrchestrationV2ThreadProjection),
           }),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({

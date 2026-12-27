@@ -1967,7 +1967,17 @@ it.effect.each(["active read", "dispatch"] as const)(
     }).pipe(Effect.provide(makeLayer())),
 );
 
-it.effect("a background wait does not read the provider threads of the thread's subagents", () => {
+it.effect.each([
+  "unsupported",
+  "release",
+  "holds turn",
+  "partial match",
+  "unmark",
+  "needs user",
+  "unregistered work",
+  "approval",
+  "question",
+] as const)("background wait release: %s (without reading child provider threads)", (mode) => {
   const providerSessionId = ProviderSessionId.make("session:coordinator");
   return Effect.gen(function* () {
     const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -1980,7 +1990,12 @@ it.effect("a background wait does not read the provider threads of the thread's 
       threadId,
       ProviderThreadId.make("provider-thread:coordinator"),
       now,
-      { providerSessionId },
+      {
+        providerSessionId,
+        ...(mode === "unregistered work"
+          ? { pendingBackgroundTasks: [{ taskId: "other-build", kind: "command" as const }] }
+          : {}),
+      },
     );
     const childThreadId = ThreadId.make("thread:finished-child");
     const childProviderThread = makeProviderThread(
@@ -2026,6 +2041,30 @@ it.effect("a background wait does not read the provider threads of the thread's 
         },
       ],
     });
+    if (mode === "approval" || mode === "question") {
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("pending-request"),
+            type: "runtime-request.updated",
+            threadId,
+            nodeId: NodeId.make("pending-node"),
+            occurredAt: now,
+            payload: {
+              id: RuntimeRequestId.make("pending-request"),
+              nodeId: NodeId.make("pending-node"),
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: mode === "question" ? "user_input" : "command",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          },
+        ],
+      });
+    }
     yield* sessions.open({
       threadId,
       providerSessionId,
@@ -2044,9 +2083,16 @@ it.effect("a background wait does not read the provider threads of the thread's 
     const result = yield* threads.awaitBackgroundTasks({
       threadId,
       taskIds: ["build"],
-      awaited: true,
+      awaited: mode !== "unmark",
+      needsUserAction: mode === "needs user",
+      ...(mode === "partial match" ? { taskIds: ["build", "finished"] } : {}),
     });
-    expect(result).toEqual({ matched: ["build"], unmatched: [] });
+    expect(result).toMatchObject({
+      matched: ["build"],
+      unmatched: mode === "partial match" ? ["finished"] : [],
+    });
+    if (mode === "release") expect(result.next).toContain("end your turn now");
+    else expect(result.next).toBeUndefined();
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -2064,11 +2110,12 @@ it.effect("a background wait does not read the provider threads of the thread's 
                     providerSessionId,
                     providerSession: makeProviderSession(providerSessionId, now),
                     events: Stream.never,
-                    awaitBackgroundTasks: ({
-                      taskIds,
-                    }: {
-                      readonly taskIds: ReadonlyArray<string>;
-                    }) => Effect.succeed({ matched: taskIds }),
+                    ...(mode === "holds turn" ? { holdsTurnForBackgroundWait: true } : {}),
+                    awaitBackgroundTasks: () =>
+                      Effect.succeed({
+                        matched: ["build"],
+                        ...(mode === "unsupported" ? {} : { canReleaseTurn: true }),
+                      }),
                   }) as unknown as ProviderAdapter.ProviderAdapterSessionRuntime,
               ),
           },

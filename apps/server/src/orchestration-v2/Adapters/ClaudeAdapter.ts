@@ -19787,8 +19787,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const owner = roster.get(taskId)?.parentTaskId;
               return owner === undefined || !foregroundLaunchedSubagentTaskIds.has(owner);
             });
+            const registered = new Set([
+              ...((yield* Ref.get(awaitedBackgroundTasksByNativeThread)).get(
+                known.nativeThreadId,
+              ) ?? []),
+              ...wakes,
+            ]);
+            const canReleaseTurn =
+              wakes.length === new Set(taskIds).size &&
+              needsUserAction !== true &&
+              foregroundLaunchedSubagentTaskIds.size === 0 &&
+              (yield* Ref.get(pendingRuntimeRequests)).size === 0 &&
+              [...roster.values()].every(
+                (task) =>
+                  (task.kind === "command" || task.kind === "monitor") &&
+                  registered.has(task.taskId) &&
+                  task.needsUserAction !== true &&
+                  (task.parentTaskId === undefined ||
+                    !foregroundLaunchedSubagentTaskIds.has(task.parentTaskId)),
+              );
             return wakes.length > 0
-              ? { matched: wakes }
+              ? { matched: wakes, ...(canReleaseTurn ? { canReleaseTurn: true as const } : {}) }
               : { matched: wakes, unmatchedKind: "foreground_subagent" as const };
           }),
           interruptTurn,

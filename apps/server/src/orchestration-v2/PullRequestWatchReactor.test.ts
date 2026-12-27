@@ -39,6 +39,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import {
+  evaluatePullRequestWatch,
+  pullRequestWatchMessage,
+  type PullRequestWatchReport,
+} from "./pullRequestWatch.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
@@ -1448,6 +1453,162 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     }
     return { threadId, key, watch, snapshotSyncedAt };
   });
+
+  it.effect(
+    "batches queued check results and comments across sweeps only for the same revision",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { threadId, key, watch } = yield* createWatchedThread("queued-batch");
+        const send = (
+          id: string,
+          kind: "checks" | "all-passed" | "remarks" | "mixed" | "approval",
+          headSha = "aaaaaaa",
+        ) =>
+          orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            threadId,
+            commandId: CommandId.make(`${threadId}-sync-${id}`),
+            ...key,
+            startedAt: watch.startedAt,
+            watch: { ...watch, headSha, checksPending: false },
+            wake: {
+              messageId: MessageId.make(`${threadId}-${id}`),
+              includesRemarks: kind === "remarks" || kind === "mixed",
+              text: id,
+              notification: {
+                source:
+                  kind === "mixed"
+                    ? { kind: "monitor" }
+                    : kind === "approval"
+                      ? { kind: "monitor", approvalBatch: { lines: ["Deploy"], total: 1 } }
+                      : { kind: "monitor", watchBatch: { kind, headSha } },
+                outcome:
+                  kind === "checks" ? "failed" : kind === "all-passed" ? "completed" : "updated",
+                summary: id,
+              },
+            },
+          });
+        yield* send("active", "checks");
+        yield* send("lint broken", "checks");
+        yield* send("remark one", "remarks");
+        yield* send("remark two", "remarks");
+        yield* send("all green", "all-passed");
+        yield* send("next commit", "checks", "bbbbbbb");
+        yield* send("other remark", "remarks", "bbbbbbb");
+        yield* send("build failed with comment", "mixed", "bbbbbbb");
+        yield* send("recovered", "all-passed", "bbbbbbb");
+        yield* send("requires approval", "approval", "bbbbbbb");
+        yield* send("after approval", "checks", "bbbbbbb");
+        const { runs, messages } = yield* orchestrator.getThreadRecords(threadId, [
+          "runs",
+          "messages",
+        ]);
+        const notices = runs.map((run) => messages.find((m) => m.id === run.userMessageId)!);
+        assert.deepEqual(
+          notices.map((m) => m.text),
+          [
+            "active",
+            "all green",
+            "remark one\n\nremark two",
+            "next commit",
+            "other remark",
+            "build failed with comment",
+            "recovered",
+            "requires approval",
+            "after approval",
+          ],
+        );
+        assert.equal(notices[1]?.notification?.outcome, "completed");
+        assert.equal(
+          notices[2]?.notification?.source.kind === "monitor" &&
+            notices[2].notification.source.pullRequest?.headSha,
+          null,
+        );
+      }),
+  );
+
+  it.effect(
+    "retains failures when only required checks pass and strips duplicate instructions",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { threadId, key, watch } = yield* createWatchedThread("gates");
+        const headSha = "abcdef1";
+        const next = { ...watch, headSha, checksPending: false };
+        const send = (id: string, report: PullRequestWatchReport) =>
+          orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            threadId,
+            ...key,
+            startedAt: watch.startedAt,
+            watch: report.next,
+            commandId: CommandId.make(`${threadId}-sync-${id}`),
+            wake: {
+              messageId: MessageId.make(`${threadId}-${id}`),
+              ...pullRequestWatchMessage({
+                number: key.number,
+                url: "https://github.com/pingdotgg/t3code/pull/7",
+                baseBranch: "main",
+                headSha,
+                report,
+              }),
+            },
+          });
+        yield* send("active", { next, changes: [{ kind: "conflicting" }], exhausted: false });
+        const evaluate = (
+          prior: typeof watch,
+          gate: "failure" | "success",
+          optional: "failure" | "success",
+        ) =>
+          evaluatePullRequestWatch(
+            prior,
+            {
+              ...watchedPullRequestDetail({
+                projectId: ProjectId.make(`${threadId}-project`),
+                number: key.number,
+                at: watch.startedAt,
+              }),
+              headSha,
+              checks: [
+                { name: "gate", status: gate, required: true, description: null, url: null },
+                { name: "optional", status: optional, description: null, url: null },
+              ],
+            },
+            [],
+            0,
+          );
+        const failure = evaluate({ ...next, awaitingBaseline: undefined }, "failure", "failure");
+        yield* send("failure", failure);
+        const partial = evaluate(failure.next, "success", "failure");
+        yield* send("gate", partial);
+        yield* send("more", {
+          next: partial.next,
+          changes: [{ kind: "checks-passed", required: true, count: 2 }],
+          exhausted: false,
+        });
+        const { runs, messages } = yield* orchestrator.getThreadRecords(threadId, [
+          "runs",
+          "messages",
+        ]);
+        assert.lengthOf(runs, 2);
+        const queued = messages.find((m) => m.id === runs[1]?.userMessageId)!;
+        assert.include(queued.text, "optional");
+        assert.include(queued.text, "2 required checks passed");
+        assert.lengthOf(queued.text.split("Look into each item"), 2);
+        assert.equal(queued.notification?.outcome, "failed");
+        assert.equal(queued.notification?.summary, "#7: checks failed; #7: checks passed");
+        const rerun = evaluate(partial.next, "failure", "failure");
+        yield* send("rerun", rerun);
+        const recovered = evaluate(rerun.next, "success", "success");
+        yield* send("recovered", recovered);
+        const after = yield* orchestrator.getThreadRecords(threadId, ["runs", "messages"]);
+        assert.lengthOf(after.runs, 2);
+        const latest = after.messages.find((m) => m.id === queued.id)!;
+        assert.notInclude(latest.text, "optional");
+        assert.equal(latest.notification?.outcome, "completed");
+      }),
+  );
 
   it.effect("combines new approvals behind a busy turn only for the same watched head", () =>
     Effect.gen(function* () {

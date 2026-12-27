@@ -98,6 +98,26 @@ ${status}
 </dl>
 </details>`;
 
+it("distinguishes a required gate passing from a superseding all-checks pass", () => {
+  for (const required of [true, false]) {
+    const { notification } = pullRequestWatchMessage({
+      number: 7,
+      url: "https://github.com/example/project/pull/7",
+      baseBranch: "main",
+      headSha: "aaaaaaa",
+      report: {
+        next: watch(),
+        exhausted: false,
+        changes: [{ kind: "checks-passed", count: 1, required }],
+      },
+    });
+    assert.deepEqual(notification.source, {
+      kind: "monitor",
+      watchBatch: { kind: required ? "checks" : "all-passed", headSha: "aaaaaaa" },
+    });
+  }
+});
+
 describe("evaluatePullRequestWatch", () => {
   it.each(["pending"] as const)("reports a required rebase once with %s CI", (status) => {
     const blocked = detail({

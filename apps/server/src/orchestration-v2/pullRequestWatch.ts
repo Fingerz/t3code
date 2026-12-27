@@ -48,6 +48,8 @@ export interface PullRequestWatchReport {
   readonly changes: ReadonlyArray<PullRequestWatchChange>;
   readonly next: ThreadPullRequestWatch;
   readonly exhausted: boolean;
+  /** A required-gate notification can also be the last successful check. */
+  readonly allChecksPassed?: boolean;
 }
 
 const isFailedCheck = (check: PullRequestCheck) =>
@@ -255,6 +257,7 @@ export function evaluatePullRequestWatch(
     gate.length > 0 &&
     awaitingApproval.every((key) => apart.includes(key)) &&
     gate.every((check) => check.status !== "pending" && !isFailedCheck(check));
+  let allChecksPassed = false;
   if (checks.length > 0 && !(unread && passedNow)) {
     const gateNames = gate.map((check) => check.name);
     // A pass told on this head stays told through reruns until a gate check fails.
@@ -274,6 +277,7 @@ export function evaluatePullRequestWatch(
       failed.length === 0 &&
       awaitingApproval.length === 0 &&
       checks.every((check) => check.status !== "pending");
+    allChecksPassed = passedNow && settled;
     // A read can miss a hold, so nothing owed is dropped while one is known.
     owedChecks = !gateFailed && told.length > 0 && awaitingApproval.length > 0 ? owedChecks : owed;
     if (passedNow && (told.length === 0 || gateGrew)) {
@@ -417,6 +421,7 @@ export function evaluatePullRequestWatch(
   const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
   return {
     changes,
+    allChecksPassed,
     next: {
       startedAt: watch.startedAt,
       headSha,
@@ -723,7 +728,73 @@ function watchText(number: number, url: string, lines: readonly string[], exhaus
   ].join("\n");
 }
 
-export function extendQueuedApproval(
+/** Fold only like-for-like updates. A required gate passing may leave optional jobs failing,
+ * so only an all-checks pass can discard an earlier failure. Keep approvals on their own path. */
+export function batchQueuedWatchUpdate(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+  notification: OrchestrationV2Notification,
+  text: string,
+) {
+  const source = notification.source;
+  if (source.kind !== "monitor") return;
+  if (source.approvalBatch) return extendQueuedApproval(projection, source);
+  const { pullRequest: stamp, watchBatch: incoming } = source;
+  if (!incoming || !stamp || stamp.watchEnded || source.otherPullRequests) return;
+  // A combined notice keeps its original queue position. Never move fresh results ahead
+  // of an intervening mixed update, approval or multi-PR wake for this same pull request.
+  // Watch updates inherit the existing queue hold. Updating a held message never releases it.
+  const queued = projection.runs
+    .filter((run) => run.status === "queued")
+    .sort((a, b) => b.ordinal - a.ordinal);
+  const queuedIds = new Set(queued.map((run) => run.userMessageId));
+  const messages = new Map(
+    projection.messages
+      .filter((message) => queuedIds.has(message.id))
+      .map((message) => [message.id, message]),
+  );
+  for (const run of queued) {
+    const message = messages.get(run.userMessageId);
+    if (!message?.notification) continue;
+    const previous = message.notification.source;
+    if (previous.kind !== "monitor") continue;
+    if (previous.otherPullRequests?.some((pr) => threadPullRequestKeysEqual(pr, stamp))) return;
+    if (!previous.pullRequest || !threadPullRequestKeysEqual(previous.pullRequest, stamp)) continue;
+    if (
+      previous.otherPullRequests ||
+      previous.approvalBatch ||
+      previous.pullRequest.watchEnded ||
+      previous.pullRequest.watchStartedAt !== stamp.watchStartedAt ||
+      previous.watchBatch?.headSha !== incoming.headSha
+    )
+      return;
+    if (previous.watchBatch.kind === "remarks" && incoming.kind !== "remarks") continue;
+    if (incoming.kind === "remarks" && previous.watchBatch.kind !== "remarks") return;
+    if (previous.pullRequest.headSha !== stamp.headSha) return;
+
+    if (incoming.kind === "all-passed" || previous.watchBatch.kind === "all-passed") {
+      return { ...message, text, notification };
+    }
+    // Keep incremental failures and every comment. Retain a single closing instruction.
+    const closing = "\n\n" + WATCHING_CLOSING;
+    const earlier = message.text.endsWith(closing)
+      ? message.text.slice(0, -closing.length)
+      : message.text;
+    return {
+      ...message,
+      text: earlier + "\n\n" + text,
+      notification: {
+        ...notification,
+        outcome:
+          message.notification.outcome === "failed" ? ("failed" as const) : notification.outcome,
+        summary: message.notification.summary.split("; ").includes(notification.summary)
+          ? message.notification.summary
+          : message.notification.summary + "; " + notification.summary,
+      },
+    };
+  }
+}
+
+function extendQueuedApproval(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
   source: Extract<OrchestrationV2Notification["source"], { kind: "monitor" }>,
 ) {
@@ -782,6 +853,16 @@ export function pullRequestWatchMessage(input: {
   const only = changes.length === 1 ? changes[0] : undefined;
   const approvals =
     only?.kind === "checks-awaiting-approval" ? approvalBatch(only.checks) : undefined;
+  const batchKind =
+    only?.kind === "remarks"
+      ? ("remarks" as const)
+      : only?.kind === "checks-passed" && (input.report.allChecksPassed ?? !only.required)
+        ? ("all-passed" as const)
+        : only?.kind === "checks-passed" ||
+            only?.kind === "checks-failed" ||
+            only?.kind === "checks-finished"
+          ? ("checks" as const)
+          : undefined;
   const lines = approvals
     ? approvalLines(approvals, context.commit)
     : changes.flatMap((change) => changeLines(change, context));
@@ -798,7 +879,13 @@ export function pullRequestWatchMessage(input: {
   return {
     text: watchText(input.number, input.url, lines, exhausted),
     notification: {
-      source: { kind: "monitor", ...(approvals && { approvalBatch: approvals }) },
+      source: {
+        kind: "monitor",
+        ...(approvals && { approvalBatch: approvals }),
+        ...(!exhausted &&
+          batchKind &&
+          input.headSha && { watchBatch: { kind: batchKind, headSha: input.headSha } }),
+      },
       outcome: failed
         ? "failed"
         : changes.every((change) => change.kind === "checks-passed")

@@ -723,7 +723,65 @@ function watchText(number: number, url: string, lines: readonly string[], exhaus
   ].join("\n");
 }
 
-export function extendQueuedApproval(
+/** Fold only like-for-like updates. A required gate passing may leave optional jobs failing,
+ * so only an all-checks pass can discard an earlier failure. Keep approvals on their own path. */
+export function batchQueuedWatchUpdate(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+  notification: OrchestrationV2Notification,
+  text: string,
+) {
+  const source = notification.source;
+  if (source.kind !== "monitor") return;
+  if (source.approvalBatch) return extendQueuedApproval(projection, source);
+  const { pullRequest: stamp, watchBatch: incoming } = source;
+  if (!incoming || !stamp || stamp.watchEnded || source.otherPullRequests) return;
+  const queued = new Set(
+    projection.runs
+      .filter((run) => run.status === "queued" && !run.queueHeld)
+      .map((run) => run.userMessageId),
+  );
+  for (const message of projection.messages) {
+    if (!queued.has(message.id) || !message.notification) continue;
+    const previous = message.notification.source;
+    if (
+      previous.kind !== "monitor" ||
+      previous.otherPullRequests ||
+      previous.approvalBatch ||
+      !previous.pullRequest ||
+      previous.pullRequest.watchEnded ||
+      previous.pullRequest.watchStartedAt !== stamp.watchStartedAt ||
+      !threadPullRequestKeysEqual(previous.pullRequest, stamp) ||
+      previous.pullRequest.headSha !== stamp.headSha ||
+      previous.watchBatch?.headSha !== incoming.headSha ||
+      (previous.watchBatch.kind === "remarks") !== (incoming.kind === "remarks")
+    )
+      continue;
+
+    if (incoming.kind === "all-passed" || previous.watchBatch.kind === "all-passed") {
+      return { ...message, text, notification };
+    }
+    // Keep incremental failures and every comment. Retain a single closing instruction.
+    const closing = "\n\n" + WATCHING_CLOSING;
+    const earlier = message.text.endsWith(closing)
+      ? message.text.slice(0, -closing.length)
+      : message.text;
+    return {
+      ...message,
+      text: earlier + "\n\n" + text,
+      notification: {
+        ...notification,
+        outcome:
+          message.notification.outcome === "failed" ? ("failed" as const) : notification.outcome,
+        summary:
+          message.notification.summary === notification.summary
+            ? notification.summary
+            : message.notification.summary + "; " + notification.summary,
+      },
+    };
+  }
+}
+
+function extendQueuedApproval(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
   source: Extract<OrchestrationV2Notification["source"], { kind: "monitor" }>,
 ) {
@@ -782,6 +840,16 @@ export function pullRequestWatchMessage(input: {
   const only = changes.length === 1 ? changes[0] : undefined;
   const approvals =
     only?.kind === "checks-awaiting-approval" ? approvalBatch(only.checks) : undefined;
+  const batchKind =
+    only?.kind === "remarks"
+      ? ("remarks" as const)
+      : only?.kind === "checks-passed" && !only.required
+        ? ("all-passed" as const)
+        : only?.kind === "checks-passed" ||
+            only?.kind === "checks-failed" ||
+            only?.kind === "checks-finished"
+          ? ("checks" as const)
+          : undefined;
   const lines = approvals
     ? approvalLines(approvals, context.commit)
     : changes.flatMap((change) => changeLines(change, context));
@@ -798,7 +866,13 @@ export function pullRequestWatchMessage(input: {
   return {
     text: watchText(input.number, input.url, lines, exhausted),
     notification: {
-      source: { kind: "monitor", ...(approvals && { approvalBatch: approvals }) },
+      source: {
+        kind: "monitor",
+        ...(approvals && { approvalBatch: approvals }),
+        ...(!exhausted &&
+          batchKind &&
+          input.headSha && { watchBatch: { kind: batchKind, headSha: input.headSha } }),
+      },
       outcome: failed
         ? "failed"
         : changes.every((change) => change.kind === "checks-passed")

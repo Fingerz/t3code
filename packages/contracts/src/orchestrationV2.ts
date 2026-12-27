@@ -1764,6 +1764,14 @@ export const OrchestrationV2NotificationSource = kindUnionWithFallback(
     Schema.Struct({
       kind: Schema.Literal("monitor"),
       pullRequest: Schema.optional(MonitorPullRequestStamp),
+      /** Single-PR updates that can share a queued turn across scans. Remarks survive pushes,
+       * so their batching key is separate from the stamp used to drop outdated results. */
+      watchBatch: Schema.optional(
+        Schema.Struct({
+          headSha: TrimmedNonEmptyString,
+          kind: Schema.Literals(["checks", "all-passed", "remarks"]),
+        }),
+      ),
       /** Only for an approval-only notice. Keep the bounded list so later scans can extend it while queued. */
       approvalBatch: Schema.optional(
         Schema.Struct({

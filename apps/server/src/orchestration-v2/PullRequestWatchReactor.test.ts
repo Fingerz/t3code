@@ -1449,6 +1449,57 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     return { threadId, key, watch, snapshotSyncedAt };
   });
 
+  it.effect(
+    "batches queued check results and comments across sweeps only for the same revision",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { threadId, key, watch } = yield* createWatchedThread("queued-batch");
+        const send = (id: string, kind: "checks" | "all-passed" | "remarks", headSha = "aaaaaaa") =>
+          orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            threadId,
+            commandId: CommandId.make(`${threadId}-sync-${id}`),
+            ...key,
+            startedAt: watch.startedAt,
+            watch: { ...watch, headSha, checksPending: false },
+            wake: {
+              messageId: MessageId.make(`${threadId}-${id}`),
+              includesRemarks: kind === "remarks",
+              text: id,
+              notification: {
+                source: { kind: "monitor", watchBatch: { kind, headSha } },
+                outcome:
+                  kind === "checks" ? "failed" : kind === "all-passed" ? "completed" : "updated",
+                summary: id,
+              },
+            },
+          });
+        yield* send("active", "checks");
+        yield* send("lint broken", "checks");
+        yield* send("remark one", "remarks");
+        yield* send("remark two", "remarks");
+        yield* send("all green", "all-passed");
+        yield* send("next commit", "checks", "bbbbbbb");
+        yield* send("other remark", "remarks", "bbbbbbb");
+        const { runs, messages } = yield* orchestrator.getThreadRecords(threadId, [
+          "runs",
+          "messages",
+        ]);
+        const notices = runs.map((run) => messages.find((m) => m.id === run.userMessageId)!);
+        assert.deepEqual(
+          notices.map((m) => m.text),
+          ["active", "all green", "remark one\n\nremark two", "next commit", "other remark"],
+        );
+        assert.equal(notices[1]?.notification?.outcome, "completed");
+        assert.equal(
+          notices[2]?.notification?.source.kind === "monitor" &&
+            notices[2].notification.source.pullRequest?.headSha,
+          null,
+        );
+      }),
+  );
+
   it.effect("combines new approvals behind a busy turn only for the same watched head", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

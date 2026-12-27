@@ -134,7 +134,7 @@ import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
 import {
   combinePullRequestWatchWakes,
   pullRequestWatchChecksRunning,
-  extendQueuedApproval,
+  batchQueuedWatchUpdate,
   type PullRequestWatchWake,
 } from "./pullRequestWatch.ts";
 import { outputRequestProblem, wasCutOwingOutput } from "./runOutput.ts";
@@ -10159,8 +10159,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} has a pending merge-back transfer; queued merge-back consumption is not implemented yet.`,
         });
       }
-      if (notification?.source.kind === "monitor" && notification.source.approvalBatch) {
-        const combined = extendQueuedApproval(projection, notification.source);
+      if (
+        notification?.source.kind === "monitor" &&
+        (notification.source.approvalBatch || notification.source.watchBatch)
+      ) {
+        const combined = batchQueuedWatchUpdate(projection, notification, dispatchText);
         if (
           combined &&
           expandAssistantCitationsForProvider(combined.text).length <=

@@ -1346,6 +1346,127 @@ it("finds text in a rendered Markdown attachment while focus is on the panel hea
   await expect.element(screen.getByRole("button", { name: "Show markdown source" })).toHaveFocus();
 });
 
+it("starts Find in file on in-view collapsed details and hidden Mermaid matches instead of skipping them", async () => {
+  const mermaidFile = new Blob(
+    ["```mermaid\nflowchart LR\n  quartermaster --> target\n```\n\nSecond quartermaster below.\n"],
+    { type: "text/markdown" },
+  );
+  {
+    await using screen = await render(
+      <div data-preview-panel-mode="inline" className="flex h-[400px]">
+        <AttachmentFilePreview
+          name="diagram.md"
+          mimeType={mermaidFile.type}
+          sizeBytes={mermaidFile.size}
+          file={mermaidFile}
+        />
+      </div>,
+    );
+    await expect.element(screen.getByText("Second quartermaster below.")).toBeVisible();
+    (screen.getByRole("button", { name: "Show markdown source" }).element() as HTMLElement).focus();
+    await userEvent.keyboard("{ControlOrMeta>}f{/ControlOrMeta}");
+    await screen.getByRole("searchbox", { name: "Find in file" }).fill("quartermaster");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/2");
+    await expect.element(screen.getByRole("button", { name: "Show diagram" })).toBeVisible();
+    await expect.element(screen.getByText("flowchart LR")).toBeVisible();
+  }
+
+  // Exercise the > 64 match binary-search branch in firstMatchBelow as well.
+  const manyMermaidEdges = Array.from(
+    { length: 40 },
+    (_, i) => `  quartermaster${i} --> target${i}`,
+  ).join("\n");
+  const manyMermaidFile = new Blob(
+    [
+      `\`\`\`mermaid\nflowchart LR\n${manyMermaidEdges}\n\`\`\`\n\n${"quartermaster ".repeat(40)}\n`,
+    ],
+    { type: "text/markdown" },
+  );
+  {
+    await using screen = await render(
+      <div data-preview-panel-mode="inline" className="flex h-[400px]">
+        <AttachmentFilePreview
+          name="many-diagram.md"
+          mimeType={manyMermaidFile.type}
+          sizeBytes={manyMermaidFile.size}
+          file={manyMermaidFile}
+        />
+      </div>,
+    );
+    await expect.element(screen.getByRole("button", { name: "Show code" })).toBeVisible();
+    (screen.getByRole("button", { name: "Show markdown source" }).element() as HTMLElement).focus();
+    await userEvent.keyboard("{ControlOrMeta>}f{/ControlOrMeta}");
+    await screen.getByRole("searchbox", { name: "Find in file" }).fill("quartermaster");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/80");
+    await expect.element(screen.getByRole("button", { name: "Show diagram" })).toBeVisible();
+  }
+
+  // In-view nested collapsed <details> opens and starts at 1/2 instead of jumping to the match below.
+  const nestedDetailsFile = new Blob(
+    [
+      "<details><summary>Outer details</summary>\n\n<details><summary>Inner details</summary>\n\nNested quartermaster inside details.\n\n</details>\n\n</details>\n\nVisible quartermaster below.\n",
+    ],
+    { type: "text/markdown" },
+  );
+  {
+    await using screen = await render(
+      <div data-preview-panel-mode="inline" className="flex h-[400px]">
+        <AttachmentFilePreview
+          name="nested-details.md"
+          mimeType={nestedDetailsFile.type}
+          sizeBytes={nestedDetailsFile.size}
+          file={nestedDetailsFile}
+        />
+      </div>,
+    );
+    await expect.element(screen.getByText("Visible quartermaster below.")).toBeVisible();
+    (screen.getByRole("button", { name: "Show markdown source" }).element() as HTMLElement).focus();
+    await userEvent.keyboard("{ControlOrMeta>}f{/ControlOrMeta}");
+    await screen.getByRole("searchbox", { name: "Find in file" }).fill("quartermaster");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/2");
+    await expect.element(screen.getByText("Nested quartermaster inside details.")).toBeVisible();
+  }
+
+  // A tall collapsed <details> already scrolled above the viewport stays closed and is skipped.
+  const tallDetailsLines = Array.from({ length: 30 }, (_, i) => `Hidden line ${i + 1}.`).join(
+    "\n\n",
+  );
+  const filler = Array.from({ length: 12 }, (_, i) => `Filler paragraph ${i + 1}.`).join("\n\n");
+  const scrolledDetailsFile = new Blob(
+    [
+      `<details><summary>Scrolled details</summary>\n\n${tallDetailsLines}\n\nHidden quartermaster at end of tall details.\n\n</details>\n\n${filler}\n\nVisible quartermaster in view.\n`,
+    ],
+    { type: "text/markdown" },
+  );
+  {
+    await using screen = await render(
+      <div data-preview-panel-mode="inline" className="flex h-[300px]">
+        <AttachmentFilePreview
+          name="scrolled-details.md"
+          mimeType={scrolledDetailsFile.type}
+          sizeBytes={scrolledDetailsFile.size}
+          file={scrolledDetailsFile}
+        />
+      </div>,
+    );
+    await expect.element(screen.getByText("Visible quartermaster in view.")).toBeVisible();
+    const scroller = screen.container
+      .querySelector<HTMLElement>("[data-markdown-find-row]")!
+      .closest<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    scroller.scrollTop = 120;
+    await vi.waitFor(() => expect(scroller.scrollTop).toBeGreaterThanOrEqual(100));
+    (screen.getByRole("button", { name: "Show markdown source" }).element() as HTMLElement).focus();
+    await userEvent.keyboard("{ControlOrMeta>}f{/ControlOrMeta}");
+    await screen.getByRole("searchbox", { name: "Find in file" }).fill("quartermaster");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("2/2");
+    expect(
+      screen.container
+        .querySelector("[data-markdown-details]")
+        ?.getAttribute("data-markdown-details-open"),
+    ).toBe("false");
+  }
+});
+
 it("pages a rendered Markdown attachment with Space and Shift+Space instead of typing into the composer", async () => {
   const file = new Blob(
     [Array.from({ length: 40 }, (_, i) => `## Section ${i + 1}\n\nText.\n`).join("\n")],

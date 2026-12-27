@@ -226,6 +226,20 @@ describe("pdfFindMatchRuns", () => {
     expect(pdfFindIncludes(foldPdfPageText("a\u0308\u0301\u00ad-\nB"), "a\u0308\u0301-b")).toBe(
       true,
     );
+    expect(pdfFindIncludes(foldPdfPageText("caf\u00e9"), "cafe\u00ad\u0301")).toBe(true);
+    expect(pdfFindIncludes(foldPdfPageText("cafe\u00ad\u0301"), "caf\u00e9")).toBe(true);
+    expect(pdfFindMatchRuns(["Cafe", "\u00ad", "\u0301"], "caf\u00e9")).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect(pdfFindMatchRuns(["Cafe", "\u00ad", "\n", "\u0301"], "caf\u00e9")).toEqual([
+      true,
+      false,
+      false,
+      true,
+    ]);
+    expect(pdfFindMatchRuns(["caf\u00e9"], "cafe\u00ad\u0301")).toEqual([true]);
   });
 
   it("joins hyphenated words when the letter before the hyphen carries combining marks", () => {

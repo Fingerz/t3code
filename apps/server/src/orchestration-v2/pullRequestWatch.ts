@@ -48,6 +48,8 @@ export interface PullRequestWatchReport {
   readonly changes: ReadonlyArray<PullRequestWatchChange>;
   readonly next: ThreadPullRequestWatch;
   readonly exhausted: boolean;
+  /** A required-gate notification can also be the last successful check. */
+  readonly allChecksPassed?: boolean;
 }
 
 const isFailedCheck = (check: PullRequestCheck) =>
@@ -255,6 +257,7 @@ export function evaluatePullRequestWatch(
     gate.length > 0 &&
     awaitingApproval.every((key) => apart.includes(key)) &&
     gate.every((check) => check.status !== "pending" && !isFailedCheck(check));
+  let allChecksPassed = false;
   if (checks.length > 0 && !(unread && passedNow)) {
     const gateNames = gate.map((check) => check.name);
     // A pass told on this head stays told through reruns until a gate check fails.
@@ -274,6 +277,7 @@ export function evaluatePullRequestWatch(
       failed.length === 0 &&
       awaitingApproval.length === 0 &&
       checks.every((check) => check.status !== "pending");
+    allChecksPassed = passedNow && settled;
     // A read can miss a hold, so nothing owed is dropped while one is known.
     owedChecks = !gateFailed && told.length > 0 && awaitingApproval.length > 0 ? owedChecks : owed;
     if (passedNow && (told.length === 0 || gateGrew)) {
@@ -417,6 +421,7 @@ export function evaluatePullRequestWatch(
   const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
   return {
     changes,
+    allChecksPassed,
     next: {
       startedAt: watch.startedAt,
       headSha,
@@ -851,7 +856,7 @@ export function pullRequestWatchMessage(input: {
   const batchKind =
     only?.kind === "remarks"
       ? ("remarks" as const)
-      : only?.kind === "checks-passed" && !only.required
+      : only?.kind === "checks-passed" && (input.report.allChecksPassed ?? !only.required)
         ? ("all-passed" as const)
         : only?.kind === "checks-passed" ||
             only?.kind === "checks-failed" ||

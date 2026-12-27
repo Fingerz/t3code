@@ -39,7 +39,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import { pullRequestWatchMessage, type PullRequestWatchChange } from "./pullRequestWatch.ts";
+import {
+  evaluatePullRequestWatch,
+  pullRequestWatchMessage,
+  type PullRequestWatchReport,
+} from "./pullRequestWatch.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
@@ -1532,13 +1536,13 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         const { threadId, key, watch } = yield* createWatchedThread("gates");
         const headSha = "abcdef1";
         const next = { ...watch, headSha, checksPending: false };
-        const send = (id: string, change: PullRequestWatchChange) =>
+        const send = (id: string, report: PullRequestWatchReport) =>
           orchestrator.dispatch({
             type: "thread.pull-request-watch.sync",
             threadId,
             ...key,
             startedAt: watch.startedAt,
-            watch: next,
+            watch: report.next,
             commandId: CommandId.make(`${threadId}-sync-${id}`),
             wake: {
               messageId: MessageId.make(`${threadId}-${id}`),
@@ -1547,17 +1551,42 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                 url: "https://github.com/pingdotgg/t3code/pull/7",
                 baseBranch: "main",
                 headSha,
-                report: { next, changes: [change], exhausted: false },
+                report,
               }),
             },
           });
-        yield* send("active", { kind: "conflicting" });
-        yield* send("failure", {
-          kind: "checks-failed",
-          failed: [{ name: "optional", status: "failure", description: null, url: null }],
+        yield* send("active", { next, changes: [{ kind: "conflicting" }], exhausted: false });
+        const evaluate = (
+          prior: typeof watch,
+          gate: "failure" | "success",
+          optional: "failure" | "success",
+        ) =>
+          evaluatePullRequestWatch(
+            prior,
+            {
+              ...watchedPullRequestDetail({
+                projectId: ProjectId.make(`${threadId}-project`),
+                number: key.number,
+                at: watch.startedAt,
+              }),
+              headSha,
+              checks: [
+                { name: "gate", status: gate, required: true, description: null, url: null },
+                { name: "optional", status: optional, description: null, url: null },
+              ],
+            },
+            [],
+            0,
+          );
+        const failure = evaluate({ ...next, awaitingBaseline: undefined }, "failure", "failure");
+        yield* send("failure", failure);
+        const partial = evaluate(failure.next, "success", "failure");
+        yield* send("gate", partial);
+        yield* send("more", {
+          next: partial.next,
+          changes: [{ kind: "checks-passed", required: true, count: 2 }],
+          exhausted: false,
         });
-        yield* send("gate", { kind: "checks-passed", required: true, count: 1 });
-        yield* send("more", { kind: "checks-passed", required: true, count: 2 });
         const { runs, messages } = yield* orchestrator.getThreadRecords(threadId, [
           "runs",
           "messages",
@@ -1569,6 +1598,15 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         assert.lengthOf(queued.text.split("Look into each item"), 2);
         assert.equal(queued.notification?.outcome, "failed");
         assert.equal(queued.notification?.summary, "#7: checks failed; #7: checks passed");
+        const rerun = evaluate(partial.next, "failure", "failure");
+        yield* send("rerun", rerun);
+        const recovered = evaluate(rerun.next, "success", "success");
+        yield* send("recovered", recovered);
+        const after = yield* orchestrator.getThreadRecords(threadId, ["runs", "messages"]);
+        assert.lengthOf(after.runs, 2);
+        const latest = after.messages.find((m) => m.id === queued.id)!;
+        assert.notInclude(latest.text, "optional");
+        assert.equal(latest.notification?.outcome, "completed");
       }),
   );
 

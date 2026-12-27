@@ -9835,6 +9835,77 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("withholds release until a legacy unknown-mode subagent finishes", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      yield* h.startTurn("Run an agent and a build.");
+      yield* h.claude.emitAndWait(
+        F.taskStarted({
+          taskId: "legacy-agent",
+          toolUseId: "toolu-legacy",
+          taskType: "local_agent",
+        }),
+      );
+      yield* h.claude.emitAndWait(wakeTaskStarted);
+      const wait = h.runtime.awaitBackgroundTasks!({
+        providerThread: h.providerThread,
+        taskIds: [WAKE_TASK_ID],
+        awaited: true,
+      });
+      assert.deepStrictEqual(yield* wait, { matched: [WAKE_TASK_ID] });
+      yield* h.claude.emitAndWait(
+        F.taskNotification({ taskId: "legacy-agent", toolUseId: "toolu-legacy" }),
+      );
+      assert.deepStrictEqual(yield* wait, { matched: [WAKE_TASK_ID], canReleaseTurn: true });
+      yield* h.finishTurn();
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each(["Bash", "Monitor"] as const)(
+    "matches a child-owned %s without releasing the root turn",
+    (taskType) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        yield* h.startTurn("Wait on a child task.");
+        yield* h.claude.emitAndWait(
+          F.assistantToolUse({
+            id: "toolu-child-task",
+            name: taskType,
+            input: { command: "run-build" },
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.taskStarted({
+            taskId: "child-task",
+            toolUseId: "toolu-child-task",
+            taskType: "local_bash",
+            isBackgrounded: true,
+            parentTaskId: "background-agent",
+          }),
+        );
+        yield* h.claude.emitAndWait(
+          F.bgTasksChanged([
+            {
+              task_id: "child-task",
+              task_type: "local_bash",
+              description: "Child task",
+              parent_task_id: "background-agent",
+            },
+          ]),
+        );
+        assert.deepStrictEqual(
+          yield* h.runtime.awaitBackgroundTasks!({
+            providerThread: h.providerThread,
+            taskIds: ["child-task"],
+            awaited: true,
+          }),
+          { matched: ["child-task"] },
+        );
+        yield* h.finishTurn();
+        assert.equal(h.publishedRoster()[0]?.kind, taskType === "Monitor" ? "monitor" : "command");
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("holds only the background tasks the agent marks awaited, until they end", () =>
     Effect.gen(function* () {
       const h = yield* makeClaudeHarness();
@@ -12246,6 +12317,16 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
       );
       yield* h.harness.awaitMatchingEvent(() => subagentStatus("own-agent") === "running");
 
+      // The stopping process must not take ownership from the replacement query.
+      yield* h.claude.emitAndWait(
+        F.taskStarted({
+          taskId: "own-agent",
+          toolUseId: "toolu-own-agent",
+          taskType: "local_agent",
+          isBackgrounded: false,
+        }),
+        0,
+      );
       yield* h.claude.endProcess(0);
       yield* Fiber.join(stop);
       yield* h.claude.emitAndWait(wakeTaskStarted);

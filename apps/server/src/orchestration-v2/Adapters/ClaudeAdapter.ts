@@ -7912,6 +7912,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // By launch: Claude Code stops these subagents' tasks when they end, even after a later move
         // to the background.
         const foregroundLaunchedSubagentTaskIds = new Map<string, ClaudeAgentSdkQuerySession>();
+        // Older CLIs omit launch mode; keep matching waits, but cannot prove a safe root release.
+        const unknownModeSubagentTaskIds = new Map<string, ClaudeAgentSdkQuerySession>();
         // Nested subagent completions notify their owner and never wake the root.
         const nestedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         const isNestedSubagentTask = (taskId: string) =>
@@ -17579,15 +17581,32 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   }
                   // Tracked as frames arrive: handling can hold a start back, or replay an old one.
                   if (message.type === "system" && message.subtype === "task_started") {
-                    if (message.is_backgrounded === false && !isClaudeNonSubagentTask(message)) {
+                    const live =
+                      !context.stopping && (yield* Ref.get(queryContext))?.query === querySession;
+                    if (
+                      live &&
+                      message.is_backgrounded === false &&
+                      !isClaudeNonSubagentTask(message)
+                    ) {
                       foregroundLaunchedSubagentTaskIds.set(message.task_id, querySession);
                     } else {
                       if (foregroundLaunchedSubagentTaskIds.get(message.task_id) === querySession)
                         foregroundLaunchedSubagentTaskIds.delete(message.task_id);
                     }
+                    if (
+                      live &&
+                      message.is_backgrounded === undefined &&
+                      !isClaudeNonSubagentTask(message)
+                    ) {
+                      unknownModeSubagentTaskIds.set(message.task_id, querySession);
+                    } else if (unknownModeSubagentTaskIds.get(message.task_id) === querySession) {
+                      unknownModeSubagentTaskIds.delete(message.task_id);
+                    }
                   } else if (message.type === "system" && message.subtype === "task_notification") {
                     if (foregroundLaunchedSubagentTaskIds.get(message.task_id) === querySession)
                       foregroundLaunchedSubagentTaskIds.delete(message.task_id);
+                    if (unknownModeSubagentTaskIds.get(message.task_id) === querySession)
+                      unknownModeSubagentTaskIds.delete(message.task_id);
                   }
                   if (
                     message.type !== "system" ||
@@ -17614,6 +17633,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               Effect.sync(() => {
                 for (const [taskId, owner] of foregroundLaunchedSubagentTaskIds) {
                   if (owner === querySession) foregroundLaunchedSubagentTaskIds.delete(taskId);
+                }
+                for (const [taskId, owner] of unknownModeSubagentTaskIds) {
+                  if (owner === querySession) unknownModeSubagentTaskIds.delete(taskId);
                 }
                 if (context.stopping) return;
                 for (const [taskId, { task }] of Ref.getUnsafe(sessionSubagentsByTaskId)) {
@@ -19799,13 +19821,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               roster.size === wakeIds.size &&
               needsUserAction !== true &&
               foregroundLaunchedSubagentTaskIds.size === 0 &&
+              unknownModeSubagentTaskIds.size === 0 &&
               (yield* Ref.get(pendingRuntimeRequests)).size === 0 &&
               [...roster.values()].every(
                 (task) =>
                   (task.kind === "command" || task.kind === "monitor") &&
                   wakeIds.has(task.taskId) &&
-                  (task.parentTaskId === undefined ||
-                    !foregroundLaunchedSubagentTaskIds.has(task.parentTaskId)),
+                  task.parentTaskId === undefined,
               );
             return wakes.length > 0
               ? { matched: wakes, ...(canReleaseTurn ? { canReleaseTurn: true as const } : {}) }

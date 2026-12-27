@@ -118,7 +118,7 @@ function foldPdfFindCharacters(text: string, dropTurkishDot = true) {
 
 // Like pdf.js, keep the hyphen in a lowercase-to-uppercase break (Wi-\nFi).
 // Check before folding case, while the difference from quar-\nterly is visible.
-const COMPOUND_WRAP = /(?<=\p{Ll}\p{M}*[-\u2010\u2011])\n(?=\p{Lu})/gu;
+const COMPOUND_WRAP = /(?<=\p{Ll}\p{M}*\u00ad*[-\u2010\u2011])\n(?=\u00ad*\p{Lu})/gu;
 
 // Chinese and Japanese text has no word spaces, so a line end between ideographs or kana joins
 // them, as pdf.js's own find does. A space the document itself holds still counts. \p{Ideographic}

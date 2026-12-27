@@ -218,6 +218,14 @@ describe("pdfFindMatchRuns", () => {
     expect(pdfFindIncludes(foldPdfPageText("foo-\u00ad\nbar"), "foo-bar")).toBe(true);
     expect(pdfFindIncludes(foldPdfPageText("foo-\n\u00adbar"), "foobar")).toBe(true);
     expect(pdfFindMatchRuns(["foo-", "\n", "\u00adbar"], "foobar")).toEqual([true, false, true]);
+    expect(pdfFindIncludes(foldPdfPageText("Wi\u00ad-\nFi"), "wi-fi")).toBe(true);
+    expect(pdfFindIncludes(foldPdfPageText("Wi\u00ad-\nFi"), "Wi\u00ad-Fi")).toBe(true);
+    expect(pdfFindMatchRuns(["Wi\u00ad-", "\n", "Fi"], "wi-fi")).toEqual([true, false, true]);
+    expect(pdfFindIncludes(foldPdfPageText("Wi-\n\u00adFi"), "wi-fi")).toBe(true);
+    expect(pdfFindMatchRuns(["Wi-", "\n", "\u00adFi"], "wi-fi")).toEqual([true, false, true]);
+    expect(pdfFindIncludes(foldPdfPageText("a\u0308\u0301\u00ad-\nB"), "a\u0308\u0301-b")).toBe(
+      true,
+    );
   });
 
   it("joins hyphenated words when the letter before the hyphen carries combining marks", () => {

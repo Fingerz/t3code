@@ -1,3 +1,4 @@
+import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -70,6 +71,177 @@ describe("queued run delivery order", () => {
       "run:later-automatic",
     ]);
   });
+
+  it.each([
+    ["delegated completions", { delegatedCompletion }],
+    [
+      "mixed finished jobs with an unknown command exit",
+      {
+        notification: backgroundWorkNotification([
+          { kind: "command", outcome: "unknown" },
+          { kind: "subagent", outcome: "completed" },
+        ]),
+      },
+    ],
+    [
+      "native command completions",
+      { notification: { ...notification, source: { kind: "command" }, outcome: "completed" } },
+    ],
+    [
+      "unknown-exit native command completions",
+      { notification: { ...notification, source: { kind: "command" }, outcome: "unknown" } },
+    ],
+    [
+      "mixed native terminal reports",
+      {
+        notification: {
+          ...notification,
+          source: { kind: "background_task" },
+          outcome: "completed",
+        },
+      },
+    ],
+    [
+      "native subagent completions",
+      { notification: { ...notification, source: { kind: "subagent" }, outcome: "failed" } },
+    ],
+    [
+      "pull request watch results",
+      {
+        notification: {
+          ...notification,
+          source: {
+            kind: "monitor",
+            pullRequest: {
+              host: "github.com",
+              repository: "example/project",
+              number: 1,
+              watchStartedAt: at("09:00:00"),
+              headSha: null,
+            },
+          },
+        },
+      },
+    ],
+  ])("gives %s a bounded boost without changing manual message order", (_, kind) => {
+    const projection = {
+      messages: [
+        { id: "message:old" },
+        { id: "message:moved" },
+        { id: "message:automatic", ...kind },
+      ],
+      runs: [
+        {
+          id: "run:old",
+          ordinal: 1,
+          queuePosition: 2,
+          requestedAt: at("10:00:00"),
+          status: "queued",
+          userMessageId: "message:old",
+        },
+        {
+          id: "run:moved",
+          ordinal: 2,
+          queuePosition: 1,
+          requestedAt: at("10:00:05"),
+          status: "queued",
+          userMessageId: "message:moved",
+        },
+        {
+          id: "run:automatic",
+          ordinal: 3,
+          queuePosition: 3,
+          requestedAt: at("10:00:20"),
+          status: "queued",
+          userMessageId: "message:automatic",
+        },
+      ],
+    };
+    const order = () => queuedRunsInDeliveryOrder(projection as never).map((run) => run.id);
+
+    expect(order()).toEqual(["run:automatic", "run:moved", "run:old"]);
+
+    // New automatic arrivals eventually stop passing the oldest waiting message lane.
+    projection.runs[2]!.requestedAt = at("10:00:36");
+    expect(order()).toEqual(["run:moved", "run:old", "run:automatic"]);
+  });
+
+  it.each([
+    { source: { kind: "system" }, outcome: "completed" },
+    { source: { kind: "monitor" }, outcome: "updated" },
+    { source: { kind: "delegated_task", taskIds: ["task:child"] }, outcome: "updated" },
+    { source: { kind: "command" }, outcome: "updated" },
+    { source: { kind: "background_task" }, outcome: "updated" },
+    { source: { kind: "background_task" }, outcome: "unknown" },
+  ])("does not boost unrelated notifications: $source.kind / $outcome", (notice) => {
+    const projection = {
+      messages: [
+        { id: "message:user" },
+        { id: "message:notice", notification: { ...notification, ...notice } },
+      ],
+      runs: [
+        {
+          id: "run:user",
+          ordinal: 1,
+          requestedAt: at("10:00:00"),
+          status: "queued",
+          userMessageId: "message:user",
+        },
+        {
+          id: "run:notice",
+          ordinal: 2,
+          requestedAt: at("10:00:10"),
+          status: "queued",
+          userMessageId: "message:notice",
+        },
+      ],
+    };
+    expect(queuedRunsInDeliveryOrder(projection as never).map((run) => run.id)).toEqual([
+      "run:user",
+      "run:notice",
+    ]);
+  });
+
+  it.each([
+    { source: { kind: "system" }, outcome: "completed" },
+    { source: { kind: "delegated_task", taskIds: ["task:child"] }, outcome: "updated" },
+  ])(
+    "lets completions pass an older ordinary $source.kind notice, retaining class order",
+    (notice) => {
+      const projection = {
+        messages: [
+          { id: "message:user" },
+          { id: "message:ordinary", notification: { ...notification, ...notice } },
+          {
+            id: "message:completion",
+            notification: { ...notification, source: { kind: "command" }, outcome: "completed" },
+          },
+          { id: "message:later-ordinary", notification: { ...notification, ...notice } },
+          {
+            id: "message:later-completion",
+            notification: { ...notification, source: { kind: "subagent" }, outcome: "completed" },
+          },
+        ],
+        runs: ["user", "ordinary", "completion", "later-ordinary", "later-completion"].map(
+          (name, index) => ({
+            id: `run:${name}`,
+            ordinal: index + 1,
+            queuePosition: index + 1,
+            requestedAt: at(`10:00:${String(index * 5).padStart(2, "0")}`),
+            status: "queued",
+            userMessageId: `message:${name}`,
+          }),
+        ),
+      };
+      expect(queuedRunsInDeliveryOrder(projection as never).map((run) => run.id)).toEqual([
+        "run:completion",
+        "run:later-completion",
+        "run:user",
+        "run:ordinary",
+        "run:later-ordinary",
+      ]);
+    },
+  );
 
   it("keeps manual queue order for queued messages when history holds automatic ones", () => {
     const projection = {

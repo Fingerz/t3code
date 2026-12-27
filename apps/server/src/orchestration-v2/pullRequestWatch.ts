@@ -735,27 +735,36 @@ export function batchQueuedWatchUpdate(
   if (source.approvalBatch) return extendQueuedApproval(projection, source);
   const { pullRequest: stamp, watchBatch: incoming } = source;
   if (!incoming || !stamp || stamp.watchEnded || source.otherPullRequests) return;
-  const queued = new Set(
-    projection.runs
-      .filter((run) => run.status === "queued" && !run.queueHeld)
-      .map((run) => run.userMessageId),
+  // A combined notice keeps its original queue position. Never move fresh results ahead
+  // of an intervening mixed update, approval or multi-PR wake for this same pull request.
+  // Watch updates inherit the existing queue hold. Updating a held message never releases it.
+  const queued = projection.runs
+    .filter((run) => run.status === "queued")
+    .sort((a, b) => b.ordinal - a.ordinal);
+  const queuedIds = new Set(queued.map((run) => run.userMessageId));
+  const messages = new Map(
+    projection.messages
+      .filter((message) => queuedIds.has(message.id))
+      .map((message) => [message.id, message]),
   );
-  for (const message of projection.messages) {
-    if (!queued.has(message.id) || !message.notification) continue;
+  for (const run of queued) {
+    const message = messages.get(run.userMessageId);
+    if (!message?.notification) continue;
     const previous = message.notification.source;
+    if (previous.kind !== "monitor") continue;
+    if (previous.otherPullRequests?.some((pr) => threadPullRequestKeysEqual(pr, stamp))) return;
+    if (!previous.pullRequest || !threadPullRequestKeysEqual(previous.pullRequest, stamp)) continue;
     if (
-      previous.kind !== "monitor" ||
       previous.otherPullRequests ||
       previous.approvalBatch ||
-      !previous.pullRequest ||
       previous.pullRequest.watchEnded ||
       previous.pullRequest.watchStartedAt !== stamp.watchStartedAt ||
-      !threadPullRequestKeysEqual(previous.pullRequest, stamp) ||
-      previous.pullRequest.headSha !== stamp.headSha ||
-      previous.watchBatch?.headSha !== incoming.headSha ||
-      (previous.watchBatch.kind === "remarks") !== (incoming.kind === "remarks")
+      previous.watchBatch?.headSha !== incoming.headSha
     )
-      continue;
+      return;
+    if (previous.watchBatch.kind === "remarks" && incoming.kind !== "remarks") continue;
+    if (incoming.kind === "remarks" && previous.watchBatch.kind !== "remarks") return;
+    if (previous.pullRequest.headSha !== stamp.headSha) return;
 
     if (incoming.kind === "all-passed" || previous.watchBatch.kind === "all-passed") {
       return { ...message, text, notification };
@@ -772,10 +781,9 @@ export function batchQueuedWatchUpdate(
         ...notification,
         outcome:
           message.notification.outcome === "failed" ? ("failed" as const) : notification.outcome,
-        summary:
-          message.notification.summary === notification.summary
-            ? notification.summary
-            : message.notification.summary + "; " + notification.summary,
+        summary: message.notification.summary.split("; ").includes(notification.summary)
+          ? message.notification.summary
+          : message.notification.summary + "; " + notification.summary,
       },
     };
   }

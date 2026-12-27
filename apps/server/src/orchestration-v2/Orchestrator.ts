@@ -1356,6 +1356,19 @@ function worktreeSetupPending(
   );
 }
 
+/** Only advise the active coordinator about watch updates that could start on release. */
+export function isDeliverablePullRequestWake(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
+  run: OrchestrationV2Run,
+): boolean {
+  return (
+    run.status === "queued" &&
+    !run.queueHeld &&
+    !isStalePullRequestWatchWake(projection, run) &&
+    !pullRequestWatchWakeAwaitsRead(projection, run)
+  );
+}
+
 function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
 ): OrchestrationV2Run | undefined {

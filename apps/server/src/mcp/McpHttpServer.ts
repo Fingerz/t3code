@@ -1503,7 +1503,9 @@ const withQueuedCoordinatorAdvisory = Effect.fn("McpHttpServer.withQueuedCoordin
               McpInvocationContext.McpInvocationContext,
             );
             const caller = Option.getOrUndefined(invocation)?.thread;
-            return caller === undefined ? result : yield* advisory.append(result, caller);
+            return caller === undefined
+              ? result
+              : yield* advisory.append(result, caller, options.tool.outputSchema);
           }),
         });
       }),

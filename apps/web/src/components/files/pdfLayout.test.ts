@@ -161,4 +161,107 @@ describe("pdfFindMatchRuns", () => {
     expect(pdfFindIncludes(foldPdfPageText("foo-\n-\nbar"), "foo--bar")).toBe(true);
     expect(pdfFindIncludes(foldPdfPageText("foo-\n-\nbar"), "- bar")).toBe(false);
   });
+
+  it("drops soft hyphens inside words and joins words wrapped on a soft hyphen", () => {
+    expect(pdfFindIncludes(foldPdfPageText("quar\u00ad\nterly report"), "quarterly report")).toBe(
+      true,
+    );
+    expect(pdfFindIncludes(foldPdfPageText("quar\u00ad\nterly report"), "quar-terly")).toBe(false);
+    expect(pdfFindMatchRuns(["quar\u00ad", "\n", "terly"], "quarterly")).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect(pdfFindMatchRuns(["quar", "\u00ad", "\n", "terly"], "quarterly")).toEqual([
+      true,
+      false,
+      false,
+      true,
+    ]);
+    expect(pdfFindIncludes(foldPdfPageText("auto\u00admatic"), "automatic")).toBe(true);
+    expect(pdfFindMatchRuns(["auto", "\u00ad", "matic"], "automatic")).toEqual([true, false, true]);
+    expect(pdfFindIncludes(foldPdfPageText("Type\u00ad\nScript"), "typescript")).toBe(true);
+    expect(pdfFindIncludes(foldPdfPageText("Type\u00ad\nScript"), "type-script")).toBe(false);
+    expect(pdfFindMatchRuns(["Type\u00ad", "\n", "Script"], "typescript")).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect(pdfFindIncludes(foldPdfPageText("quar\u00ad\n\nterly"), "quarterly")).toBe(false);
+    expect(pdfFindIncludes(foldPdfPageText("quar\u00ad\n\nterly"), "quar terly")).toBe(true);
+    expect(pdfFindMatchRuns(["quar\u00ad", "\n", "\n", "terly"], "quarterly")).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(pdfFindIncludes(foldPdfPageText("quar \u00ad\nterly"), "quarterly")).toBe(false);
+    expect(pdfFindIncludes(foldPdfPageText("quar\u00ad\n terly"), "quarterly")).toBe(false);
+    expect(pdfFindIncludes(foldPdfPageText("foo\u00ad\n\u00ad\nbar"), "foobar")).toBe(true);
+    expect(pdfFindMatchRuns(["foo\u00ad", "\n", "\u00ad", "\n", "bar"], "foobar")).toEqual([
+      true,
+      false,
+      false,
+      false,
+      true,
+    ]);
+    expect(pdfFindIncludes(foldPdfPageText("quarterly"), "quar\u00adterly")).toBe(true);
+    expect(pdfFindIncludes(foldPdfPageText("quarterly"), "quar\u00ad\nterly")).toBe(true);
+    expect(pdfFindIncludes(foldPdfPageText("quarterly"), "\u00ad")).toBe(false);
+    expect(pdfFindMatchRuns(["quarterly"], "\u00ad")).toEqual([false]);
+    expect(pdfFindMatchRuns(["Cafe", "\u0301\u00ad", "\n", "s"], "cafés")).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ]);
+    expect(pdfFindIncludes(foldPdfPageText("foo-\u00ad\nbar"), "foo-bar")).toBe(true);
+    expect(pdfFindIncludes(foldPdfPageText("foo-\n\u00adbar"), "foobar")).toBe(true);
+    expect(pdfFindMatchRuns(["foo-", "\n", "\u00adbar"], "foobar")).toEqual([true, false, true]);
+  });
+
+  it("joins hyphenated words when the letter before the hyphen carries combining marks", () => {
+    expect(pdfFindIncludes(foldPdfPageText("क\u093e-\nख"), "क\u093eख")).toBe(true);
+    expect(pdfFindMatchRuns(["क", "\u093e-", "\n", "ख"], "क\u093eख")).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ]);
+    expect(pdfFindIncludes(foldPdfPageText("a\u0308\u0301-\nb"), "a\u0308\u0301b")).toBe(true);
+    expect(pdfFindMatchRuns(["a\u0308", "\u0301-", "\n", "b"], "a\u0308\u0301b")).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ]);
+    // Soft hyphens with trailing combining marks also join cleanly across line breaks.
+    expect(pdfFindIncludes(foldPdfPageText("क\u093e\u00ad\nख"), "क\u093eख")).toBe(true);
+    expect(pdfFindMatchRuns(["क", "\u093e\u00ad", "\n", "ख"], "क\u093eख")).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ]);
+    expect(pdfFindIncludes(foldPdfPageText("क\u093e-\n\u00adख"), "क\u093eख")).toBe(true);
+    expect(pdfFindMatchRuns(["क", "\u093e-", "\n", "\u00adख"], "क\u093eख")).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ]);
+    expect(pdfFindIncludes(foldPdfPageText("a\u0308\u0301\u00ad-\nb"), "a\u0308\u0301b")).toBe(
+      true,
+    );
+    expect(pdfFindMatchRuns(["a\u0308", "\u0301\u00ad-", "\n", "b"], "a\u0308\u0301b")).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ]);
+    // Compound wraps and non-letters with trailing combining marks still keep their hyphen.
+    expect(pdfFindIncludes(foldPdfPageText("a\u0308\u0301-\nB"), "a\u0308\u0301-b")).toBe(true);
+    expect(pdfFindIncludes(foldPdfPageText("1\u0301-\nb"), "1\u0301-b")).toBe(true);
+    expect(pdfFindMatchRuns(["1\u0301-", "\n", "b"], "1\u0301b")).toEqual([false, false, false]);
+  });
 });

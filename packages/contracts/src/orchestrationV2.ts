@@ -1774,7 +1774,11 @@ export const OrchestrationV2NotificationSource = kindUnionWithFallback(
       /** The other pull requests one wake covers; outdated ones leave it before it starts. */
       otherPullRequests: Schema.optional(Schema.Array(MonitorPullRequestStamp)),
     }),
-    Schema.Struct({ kind: Schema.Literal("background_task") }),
+    Schema.Struct({
+      kind: Schema.Literal("background_task"),
+      /** Mixed command and subagent finishes can have an unknown exit status. */
+      terminalBatch: Schema.optional(Schema.Literal(true)),
+    }),
     Schema.Struct({
       kind: Schema.Literal("system"),
       launchedThreadId: Schema.optional(ThreadId),

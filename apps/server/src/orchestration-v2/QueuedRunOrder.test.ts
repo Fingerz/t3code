@@ -1,3 +1,4 @@
+import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -73,6 +74,15 @@ describe("queued run delivery order", () => {
 
   it.each([
     ["delegated completions", { delegatedCompletion }],
+    [
+      "mixed finished jobs with an unknown command exit",
+      {
+        notification: backgroundWorkNotification([
+          { kind: "command", outcome: "unknown" },
+          { kind: "subagent", outcome: "completed" },
+        ]),
+      },
+    ],
     [
       "native command completions",
       { notification: { ...notification, source: { kind: "command" }, outcome: "completed" } },

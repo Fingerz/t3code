@@ -23,14 +23,17 @@ function queueLane(
 function hasCompletionPriority(
   message: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion" | "notification">,
 ): boolean {
-  if (message.delegatedCompletion !== undefined) return true;
   const notification = message.notification;
   if (notification === undefined) return false;
   const source = notification.source;
   if (source.kind === "monitor") {
     return source.pullRequest !== undefined || (source.otherPullRequests?.length ?? 0) > 0;
   }
-  if (source.kind === "command" || source.kind === "subagent") {
+  if (
+    source.kind === "command" ||
+    source.kind === "subagent" ||
+    (source.kind === "background_task" && source.terminalBatch === true)
+  ) {
     return notification.outcome !== "updated";
   }
   return (

@@ -3,7 +3,7 @@ import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import type { Element, Nodes } from "hast";
 import { expect, it } from "vite-plus/test";
 
-import { renderedMarkdownText } from "./ChunkedMarkdown";
+import { cachedRenderedMarkdownText, renderedMarkdownText } from "./ChunkedMarkdown";
 import { findMarkdownFragment, type MarkdownPiece, markdownPieces } from "./markdownPieces";
 
 const shownText = (markdown: string, windowsDrivePaths?: boolean) =>
@@ -72,6 +72,43 @@ it.each([
     expect(shownText(markdown, windowsDrivePaths)).toBe(text);
   },
 );
+
+it("invalidates cached find text for the same tree when linkBase changes", () => {
+  const [piece] = markdownPieces(
+    "See `C:\\ci\\src\\app.ts`, `~/docs/guide.md`, `/other/docs/guide.md`, and `./app.ts`.",
+    false,
+  );
+  const tree = piece!.tree;
+
+  expect(
+    cachedRenderedMarkdownText(tree, {
+      cwd: "/repo",
+      dir: "/repo",
+      homeDirectory: undefined,
+      windowsDrivePaths: undefined,
+    }),
+  ).toBe("See app.ts · ci/src, guide.md · ~/docs, guide.md · other/docs, and app.ts · repo.");
+
+  expect(
+    cachedRenderedMarkdownText(tree, {
+      cwd: "/repo",
+      dir: "/repo",
+      homeDirectory: "/home/alice",
+      windowsDrivePaths: false,
+    }),
+  ).toBe("See C:\\ci\\src\\app.ts, guide.md · alice/docs, guide.md · other/docs, and app.ts.");
+
+  expect(
+    cachedRenderedMarkdownText(tree, {
+      cwd: "/other",
+      dir: "/other/sub",
+      homeDirectory: "/home/alice",
+      windowsDrivePaths: true,
+    }),
+  ).toBe(
+    "See app.ts · ci/src, guide.md · alice/docs, guide.md · other/docs, and app.ts · other/sub.",
+  );
+});
 
 const elements = (node: Nodes): Element[] =>
   node.type === "element"

@@ -1,7 +1,9 @@
+import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_READ_ALOUD_SETTINGS } from "@t3tools/contracts/readAloud";
 import { readAloudText } from "@t3tools/shared/read-aloud";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
@@ -74,11 +76,17 @@ vi.mock(import("../state/use-atom-query-runner"), async (original) => ({
     family === filesystemEnvironment.getMetadata ? filesystemMetadata : workspaceSearch) as never,
 }));
 
+const dynamicHostConfigSlot = vi.hoisted(() => ({
+  atom: null as import("effect/reactivity/Atom").Writable<unknown, unknown> | null,
+}));
+
 // Atoms derived from the server config run in the real registry over a missing config.
 vi.mock(import("../state/server"), async (original) => {
   const actual = await original();
   const { Atom } = await import("effect/reactivity");
   const noConfig = Atom.make(null);
+  const dynamicHostConfig = Atom.make<unknown>(null);
+  dynamicHostConfigSlot.atom = dynamicHostConfig;
   const modelsConfig = Atom.make({
     environment: { platform: { os: "darwin" }, capabilities: {} },
     availableEditors: [],
@@ -110,7 +118,9 @@ vi.mock(import("../state/server"), async (original) => {
       configValueAtom: ((environmentId: string) =>
         environmentId === "models"
           ? modelsConfig
-          : (hostConfigs[environmentId] ?? noConfig)) as never,
+          : environmentId === "host-dynamic"
+            ? dynamicHostConfig
+            : (hostConfigs[environmentId] ?? noConfig)) as never,
     },
   };
 });
@@ -1445,6 +1455,68 @@ describe("ChatMarkdown copy", () => {
     expect(payload.text).toBe("[^2]: Second.");
     const pasted = new DOMParser().parseFromString(payload.html, "text/html").body;
     expect(pasted.textContent?.trim()).toBe("Second.");
+  });
+
+  it("updates offscreen find results in ChunkedMarkdown when host config loads", async () => {
+    setup();
+    const registry = AtomRegistry.make();
+    const filler = Array.from(
+      { length: 12 },
+      (_, i) => `## Section ${i + 1}\n\n${"Paragraph filler words. ".repeat(250)}`,
+    ).join("\n\n");
+    const text = `${filler}\n\nOffscreen tail: \`C:\\ci\\src\\app.ts\`, \`~/docs/guide.md\`, and \`/other/docs/guide.md\`.`;
+    const pieces = markdownPieces(text, false);
+    expect(pieces.length).toBeGreaterThan(4);
+
+    await using screen = await render(
+      <RegistryContext value={registry}>
+        <div data-preview-panel-mode="inline" className="flex h-[300px] flex-col">
+          <ChunkedMarkdown
+            text={text}
+            pieces={pieces}
+            cwd="/home/alice/project"
+            relativePath="notes.md"
+            threadRef={{
+              environmentId: EnvironmentId.make("host-dynamic"),
+              threadId: ThreadId.make("test"),
+            }}
+            workspaceMutationId={null}
+          />
+        </div>
+      </RegistryContext>,
+    );
+
+    const focusTarget = screen.container.querySelector<HTMLElement>("[data-file-content-focus]")!;
+    await vi.waitFor(() => {
+      const mountedRows = screen.container.querySelectorAll("[data-markdown-find-row]");
+      expect(mountedRows.length).toBeGreaterThan(0);
+      expect(mountedRows.length).toBeLessThan(pieces.length);
+    });
+    focusTarget.focus();
+    await userEvent.keyboard("{ControlOrMeta>}f{/ControlOrMeta}");
+    const find = screen.getByRole("searchbox", { name: "Find in file" });
+    await expect.element(find).toHaveFocus();
+
+    // Before host config loads, `C:\ci\src\app.ts` is cached as a chip (`app.ts`) and `~/docs/guide.md` disambiguates with `~/docs`.
+    await userEvent.fill(find, "C:\\ci\\src\\app.ts");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("0/0");
+
+    // Once host config loads for Linux with homeDirectory, `C:\…` renders as code and `~/docs/guide.md` disambiguates with `alice/docs`.
+    await act(() => {
+      registry.set(dynamicHostConfigSlot.atom!, {
+        environment: { platform: { os: "linux" }, capabilities: { windowsDrivePaths: false } },
+        homeDirectory: "/home/alice",
+        availableEditors: [],
+        settings: { providerInstances: {} },
+        providers: [],
+      });
+    });
+
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/1");
+    await userEvent.fill(find, "~/docs");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("0/0");
+    await userEvent.fill(find, "alice/docs");
+    await expect.element(screen.getByRole("status")).toHaveTextContent("1/1");
   });
 
   it("copies part of inline code without prose escapes", async () => {

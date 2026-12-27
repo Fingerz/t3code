@@ -10,6 +10,8 @@ import * as DateTime from "effect/DateTime";
 // across lanes, so each lane is ordered by itself.
 const LANES = ["completion", "notification", "message"] as const;
 
+const AUTOMATIC_COMPLETION_BOOST_MS = 30_000;
+
 function queueLane(
   message: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion" | "notification">,
 ): (typeof LANES)[number] {
@@ -17,7 +19,25 @@ function queueLane(
   return message.notification === undefined ? "message" : "notification";
 }
 
-/** A delegated completion or wake notification: delivered in request order, never moved by hand. */
+function hasCompletionPriority(
+  message: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion" | "notification">,
+): boolean {
+  if (message.delegatedCompletion !== undefined) return true;
+  const notification = message.notification;
+  if (notification === undefined) return false;
+  const source = notification.source;
+  if (source.kind === "monitor") {
+    return source.pullRequest !== undefined || (source.otherPullRequests?.length ?? 0) > 0;
+  }
+  return (
+    (source.kind === "command" || source.kind === "subagent" || source.kind === "delegated_task") &&
+    (notification.outcome === "completed" ||
+      notification.outcome === "failed" ||
+      notification.outcome === "cancelled")
+  );
+}
+
+/** A delegated completion or wake notification: never moved by hand. */
 export function isAutomaticCompletionRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
   run: OrchestrationV2Run,
@@ -76,8 +96,11 @@ export function queuedRunsInDeliveryOrder(
 
   const queuedIds = new Set(queued.map((run) => run.userMessageId));
   const laneByMessageId = new Map<MessageId, (typeof LANES)[number]>();
+  const priorityMessageIds = new Set<MessageId>();
   for (const message of projection.messages) {
-    if (queuedIds.has(message.id)) laneByMessageId.set(message.id, queueLane(message));
+    if (!queuedIds.has(message.id)) continue;
+    laneByMessageId.set(message.id, queueLane(message));
+    if (hasCompletionPriority(message)) priorityMessageIds.add(message.id);
   }
   queued.sort(byQueuePosition);
   const laneOf = (run: OrchestrationV2Run) => laneByMessageId.get(run.userMessageId) ?? "message";
@@ -86,8 +109,11 @@ export function queuedRunsInDeliveryOrder(
     runs: queued.filter((run) => laneOf(run) === lane),
     index: 0,
   }));
-  // Each lane keeps its queue order and the lanes interleave by request time, so no kind can
-  // hold another back while more of it keeps arriving.
+  const deliveryTime = (run: OrchestrationV2Run) =>
+    DateTime.toEpochMillis(run.requestedAt) -
+    (priorityMessageIds.has(run.userMessageId) ? AUTOMATIC_COMPLETION_BOOST_MS : 0);
+  // A bounded boost lets recent completion news run before the next task without allowing
+  // an ongoing stream of automatic arrivals to starve older messages. Each lane keeps its order.
   const ordered: Array<OrchestrationV2Run> = [];
   for (;;) {
     let next:
@@ -95,11 +121,7 @@ export function queuedRunsInDeliveryOrder(
       | undefined;
     for (const lane of lanes) {
       const run = lane.runs[lane.index];
-      if (
-        run !== undefined &&
-        (next === undefined ||
-          DateTime.toEpochMillis(run.requestedAt) < DateTime.toEpochMillis(next.run.requestedAt))
-      ) {
+      if (run !== undefined && (next === undefined || deliveryTime(run) < deliveryTime(next.run))) {
         next = { lane, run };
       }
     }

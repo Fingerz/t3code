@@ -1500,6 +1500,7 @@ describe("ChatMarkdown copy", () => {
     // Before host config loads, `C:\ci\src\app.ts` is cached as a chip (`app.ts`) and `~/docs/guide.md` disambiguates with `~/docs`.
     await userEvent.fill(find, "C:\\ci\\src\\app.ts");
     await expect.element(screen.getByRole("status")).toHaveTextContent("0/0");
+    const scrollTopBefore = focusTarget.scrollTop;
 
     // Once host config loads for Linux with homeDirectory, `C:\…` renders as code and `~/docs/guide.md` disambiguates with `alice/docs`.
     await act(() => {
@@ -1512,7 +1513,17 @@ describe("ChatMarkdown copy", () => {
       });
     });
 
+    // Passive recount updates the match count without scrolling the reader's view away.
     await expect.element(screen.getByRole("status")).toHaveTextContent("1/1");
+    expect(focusTarget.scrollTop).toBe(scrollTopBefore);
+
+    // Stepping explicitly still reveals the offscreen match.
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain("Offscreen tail:");
+      expect(focusTarget.scrollTop).toBeGreaterThan(scrollTopBefore);
+    });
+
     await userEvent.fill(find, "~/docs");
     await expect.element(screen.getByRole("status")).toHaveTextContent("0/0");
     await userEvent.fill(find, "alice/docs");

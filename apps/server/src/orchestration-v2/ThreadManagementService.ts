@@ -2639,19 +2639,21 @@ const make = Effect.gen(function* () {
           providerThreadIds: [providerThread.id],
           runtimeRequestStatuses: ["pending"],
         })
-        .pipe(Effect.mapError(unavailable));
+        .pipe(Effect.timeout("1 second"), Effect.option);
+      if (Option.isNone(current)) return { matched, unmatched };
+      const checked = current.value;
       if (
-        current.thread.deletedAt === null &&
-        current.thread.activeProviderThreadId === providerThread.id &&
-        current.runtimeRequests.length === 0 &&
-        current.providerThreads.some(
+        checked.thread.deletedAt === null &&
+        checked.thread.activeProviderThreadId === providerThread.id &&
+        checked.runtimeRequests.length === 0 &&
+        checked.providerThreads.some(
           (candidate) =>
             candidate.id === providerThread.id &&
             candidate.providerSessionId === providerThread.providerSessionId &&
             (candidate.pendingBackgroundTasks ?? []).every(
               (task) =>
                 (task.kind === "command" || task.kind === "monitor") &&
-                (matchedIds.has(task.taskId) || task.awaited === true) &&
+                matchedIds.has(task.taskId) &&
                 task.needsUserAction !== true,
             ),
         )

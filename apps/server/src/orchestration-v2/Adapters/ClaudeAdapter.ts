@@ -7911,7 +7911,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const backgroundedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         // By launch: Claude Code stops these subagents' tasks when they end, even after a later move
         // to the background.
-        const foregroundLaunchedSubagentTaskIds = new Set<string>();
+        const foregroundLaunchedSubagentTaskIds = new Map<string, ClaudeAgentSdkQuerySession>();
         // Nested subagent completions notify their owner and never wake the root.
         const nestedSubagentTaskIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         const isNestedSubagentTask = (taskId: string) =>
@@ -17580,12 +17580,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   // Tracked as frames arrive: handling can hold a start back, or replay an old one.
                   if (message.type === "system" && message.subtype === "task_started") {
                     if (message.is_backgrounded === false && !isClaudeNonSubagentTask(message)) {
-                      foregroundLaunchedSubagentTaskIds.add(message.task_id);
+                      foregroundLaunchedSubagentTaskIds.set(message.task_id, querySession);
                     } else {
-                      foregroundLaunchedSubagentTaskIds.delete(message.task_id);
+                      if (foregroundLaunchedSubagentTaskIds.get(message.task_id) === querySession)
+                        foregroundLaunchedSubagentTaskIds.delete(message.task_id);
                     }
                   } else if (message.type === "system" && message.subtype === "task_notification") {
-                    foregroundLaunchedSubagentTaskIds.delete(message.task_id);
+                    if (foregroundLaunchedSubagentTaskIds.get(message.task_id) === querySession)
+                      foregroundLaunchedSubagentTaskIds.delete(message.task_id);
                   }
                   if (
                     message.type !== "system" ||
@@ -17610,6 +17612,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             // Before the exit waits for the lock or a transcript, a new process can already report them.
             Effect.ensuring(
               Effect.sync(() => {
+                for (const [taskId, owner] of foregroundLaunchedSubagentTaskIds) {
+                  if (owner === querySession) foregroundLaunchedSubagentTaskIds.delete(taskId);
+                }
                 if (context.stopping) return;
                 for (const [taskId, { task }] of Ref.getUnsafe(sessionSubagentsByTaskId)) {
                   if (task.status === "running") crashedSubagentIds.add(taskId);
@@ -19787,22 +19792,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const owner = roster.get(taskId)?.parentTaskId;
               return owner === undefined || !foregroundLaunchedSubagentTaskIds.has(owner);
             });
-            const registered = new Set([
-              ...((yield* Ref.get(awaitedBackgroundTasksByNativeThread)).get(
-                known.nativeThreadId,
-              ) ?? []),
-              ...wakes,
-            ]);
+            const wakeIds = new Set(wakes);
             const canReleaseTurn =
               wakes.length === new Set(taskIds).size &&
+              // Queued unmarks can invalidate older marks, so this call must cover the roster.
+              roster.size === wakeIds.size &&
               needsUserAction !== true &&
               foregroundLaunchedSubagentTaskIds.size === 0 &&
               (yield* Ref.get(pendingRuntimeRequests)).size === 0 &&
               [...roster.values()].every(
                 (task) =>
                   (task.kind === "command" || task.kind === "monitor") &&
-                  registered.has(task.taskId) &&
-                  task.needsUserAction !== true &&
+                  wakeIds.has(task.taskId) &&
                   (task.parentTaskId === undefined ||
                     !foregroundLaunchedSubagentTaskIds.has(task.parentTaskId)),
               );

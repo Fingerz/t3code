@@ -1975,6 +1975,9 @@ it.effect.each([
   "unmark",
   "needs user",
   "unregistered work",
+  "previously awaited work",
+  "check fails",
+  "check times out",
   "approval",
   "question",
 ] as const)("background wait release: %s (without reading child provider threads)", (mode) => {
@@ -1992,8 +1995,16 @@ it.effect.each([
       now,
       {
         providerSessionId,
-        ...(mode === "unregistered work"
-          ? { pendingBackgroundTasks: [{ taskId: "other-build", kind: "command" as const }] }
+        ...(mode === "unregistered work" || mode === "previously awaited work"
+          ? {
+              pendingBackgroundTasks: [
+                {
+                  taskId: "other-build",
+                  kind: "command" as const,
+                  ...(mode === "previously awaited work" ? { awaited: true as const } : {}),
+                },
+              ],
+            }
           : {}),
       },
     );
@@ -2079,6 +2090,33 @@ it.effect.each([
     // Reading this provider thread fails.
     yield* sql`UPDATE orchestration_v2_projection_provider_threads
       SET payload_json = '{"obsolete":true}' WHERE provider_thread_id = ${childProviderThread.id}`;
+
+    if (mode === "check fails" || mode === "check times out") {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const read = orchestrator.getThreadRecords;
+      const checking = yield* Deferred.make<void>();
+      const spy = vi
+        .spyOn(orchestrator, "getThreadRecords")
+        .mockImplementation((...args) =>
+          args[1]?.includes("runtimeRequests")
+            ? Deferred.succeed(checking, undefined).pipe(
+                Effect.andThen(
+                  mode === "check times out"
+                    ? Effect.never
+                    : Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
+                ),
+              )
+            : read(...args),
+        );
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+      const waiting = yield* threads
+        .awaitBackgroundTasks({ threadId, taskIds: ["build"], awaited: true })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(checking);
+      if (mode === "check times out") yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(waiting)).toEqual({ matched: ["build"], unmatched: [] });
+      return;
+    }
 
     const result = yield* threads.awaitBackgroundTasks({
       threadId,

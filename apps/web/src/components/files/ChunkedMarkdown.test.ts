@@ -33,6 +33,22 @@ it("searches a descriptive file link's label, not its hidden filename", () => {
   expect(shownText("[Get ![the manifest](./manifest.json)](/repo/cases.zip)")).toBe(
     "Get the manifest",
   );
+  // A file-link image nested inside a link renders as text (or is replaced by the outer chip),
+  // so it must not disambiguate an unrelated chip with the same basename.
+  expect(
+    shownText(
+      "[Open ![the manifest](a/manifest.json)](https://example.com) and [manifest.json](b/manifest.json)",
+    ),
+  ).toBe("Open the manifest and manifest.json");
+  expect(shownText("[Get ![](a/manifest.json)](/repo/cases.zip) and `b/manifest.json`")).toBe(
+    "Get manifest.json and manifest.json",
+  );
+  expect(
+    shownText("[![the manifest](a/manifest.json)](/repo/cases.zip) and `b/manifest.json`"),
+  ).toBe("cases.zip and manifest.json");
+  expect(shownText("![first](a/manifest.json) and ![second](b/manifest.json).")).toBe(
+    "manifest.json · repo/a and manifest.json · repo/b.",
+  );
 });
 
 it.each([
